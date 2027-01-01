@@ -1,4 +1,6 @@
-# steldisc
+<p align="center">
+  <img src="assets/brand/banner.svg" alt="steldisc" width="100%">
+</p>
 
 Small, zero-dependency Discord REST API v10 MCP server written in [Stelc](https://github.com/stelnetxcis-create/stelc) (`0.0.28`).
 
@@ -6,7 +8,18 @@ One binary supports both **local (`stdio`)** and **hosted (`--http`)** modes. It
 
 Outbound HTTPS uses the host `curl` binary (Schannel on Windows, system TLS on macOS/Linux) with the bot token passed strictly over `curl -K -` on stdin, never on the command line or on disk.
 
-## Configuration
+<img src="assets/brand/start.svg" alt="Quick start" width="100%">
+
+Requires Stelc 0.0.28 or newer and `curl`.
+
+```sh
+git clone https://github.com/stelnetxcis-create/steldisc
+cd steldisc
+stelc test
+stelc build
+```
+
+<img src="assets/brand/config.svg" alt="Configuration" width="100%">
 
 | Variable | Required | Description |
 | --- | --- | --- |
@@ -36,7 +49,7 @@ DISCORD_GUILDS="111111111111111111:readonly,222222222222222222:message"
 
 Always pair this with least-privilege Discord bot role permissions on the server itself.
 
-## Tools
+<img src="assets/brand/tools.svg" alt="Tools" width="100%">
 
 Every tool includes MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
@@ -48,7 +61,7 @@ Every tool includes MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idemp
 
 `request` is `admin`-only because `GET /guilds/{id}/webhooks` and `/channels/{id}/webhooks` return webhook tokens.
 
-## Build & test
+<img src="assets/brand/build.svg" alt="Build & test" width="100%">
 
 ```sh
 stelc check
@@ -57,7 +70,7 @@ stelc test
 stelc build steldisc.main -o steldisc
 ```
 
-## Usage
+<img src="assets/brand/usage.svg" alt="Usage" width="100%">
 
 ### Local mode (`stdio`)
 
@@ -90,6 +103,6 @@ DISCORD_GUILDS="<guild-1>:readonly,<guild-2>:readonly" \
 
 To expose it to a team in OpenCode Console, add the public `https://.../mcp` URL under **Admin > MCP > Connect** as a custom MCP server with a workspace key (`Bearer` matching `DISCORD_HTTP_TOKEN`, or Cloudflare Access headers).
 
-## License
+<img src="assets/brand/license.svg" alt="License" width="100%">
 
-MIT
+[MIT](LICENSE)
