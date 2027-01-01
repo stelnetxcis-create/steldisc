@@ -1,0 +1,242 @@
+namespace steldisc
+
+/// Modern MCP protocol revision supported natively (no handshake required; poolable).
+pub const MCP_VERSION: str = "2026-07-28"
+
+/// Legacy MCP protocol revision supported for `initialize` clients.
+pub const MCP_LEGACY_VERSION: str = "2025-11-25"
+
+/// Server name reported in `serverInfo`.
+pub const SERVER_NAME: str = "steldisc"
+
+/// Server version string reported in `serverInfo` and `User-Agent`.
+pub const SERVER_VERSION: str = "0.2.0"
+
+/// Per-connection MCP framing state (tracks whether a legacy `initialize` occurred).
+@derive(Copy)
+pub struct SessionState {
+    /// True once a client uses the legacy `initialize` handshake (or `mcp-protocol-version: 2025-11-25`).
+    pub legacy: bool
+}
+
+priv fn push_server_info(mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, SERVER_NAME)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, SERVER_VERSION)
+    out.push_byte('}')
+}
+
+/// Formats a JSON-RPC 2.0 error response line (without trailing newline).
+pub fn rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    bytes_to_str(out)
+}
+
+/// Wraps inner result fields (e.g. `"tools":[...]`, or `""`) in a `2026-07-28` or legacy result.
+priv fn rpc_result(
+    id_raw: str,
+    inner_fields: str,
+    cacheable: bool,
+    modern: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(inner_fields.len() + 256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":{")
+    out.push_str(inner_fields)
+    if modern {
+        if !inner_fields.is_empty() {
+            out.push_byte(',')
+        }
+        out.push_str("\"resultType\":\"complete\"")
+        if cacheable {
+            out.push_str(",\"ttlMs\":0,\"cacheScope\":\"private\"")
+        }
+        out.push_str(",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":")
+        push_server_info(mut out)
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    bytes_to_str(out)
+}
+
+priv fn tool_call_result(id_raw: str, text: str, is_error: bool, modern: bool) -> str {
+    let inner = std.bytes.Bytes.with_capacity(text.len() + 64)
+    inner.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut inner, text)
+    inner.push_str("}]")
+    if is_error {
+        inner.push_str(",\"isError\":true")
+    }
+    rpc_result(id_raw, bytes_to_str(inner), false, modern)
+}
+
+/// Handles one JSON-RPC 2.0 message and returns an optional response (`.None` for notifications).
+pub fn handle_rpc_line(
+    mut cfg: Config,
+    mut state: SessionState,
+    line: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let root = std.json.Cursor.new(bytes)
+    let kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(rpc_error("null", -32700, "Parse error")),
+    }
+    if !(kind is .Object) {
+        return .Some(rpc_error("null", -32600, "Invalid Request"))
+    }
+    let id_opt: Option<str> = try {
+        match root.opt_field("id")? {
+            .Some(ic) => .Some(slice_to_str(ic.raw()?)),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Some(rpc_error("null", -32700, "Parse error")),
+    }
+    let method: str = try {
+        root.field("method")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => {
+            return match id_opt {
+                .Some(id_raw) => .Some(rpc_error(id_raw, -32600, "Missing method")),
+                .None => .None,
+            }
+        },
+    }
+    // Notifications have no `id` and expect no reply.
+    let .Some(id_raw) = id_opt else {
+        return .None
+    }
+    let empty_obj: str = "{}"
+    let empty_bytes: [u8] = empty_obj
+    let params: std.json.Cursor = try {
+        match root.opt_field("params")? {
+            .Some(pc) => if pc.kind()? is .Object { pc } else { std.json.Cursor.new(empty_bytes) },
+            .None => std.json.Cursor.new(empty_bytes),
+        }
+    } catch {
+        std.json.Bad { .. } => return .Some(rpc_error(id_raw, -32602, "Invalid params")),
+    }
+
+    if method == "server/discover" {
+        let inner = std.bytes.Bytes.with_capacity(512)
+        inner.push_str("\"supportedVersions\":[\"")
+        inner.push_str(MCP_VERSION)
+        inner.push_str("\"],\"capabilities\":{\"tools\":{}},\"instructions\":")
+        std.json.push_str(mut inner, server_instructions(cfg))
+        return .Some(rpc_result(id_raw, bytes_to_str(inner), true, true))
+    }
+
+    if method == "initialize" {
+        state.legacy = true
+        let inner = std.bytes.Bytes.with_capacity(512)
+        inner.push_str("\"protocolVersion\":\"")
+        inner.push_str(MCP_LEGACY_VERSION)
+        inner.push_str("\",\"capabilities\":{\"tools\":{}},\"serverInfo\":")
+        push_server_info(mut inner)
+        inner.push_str(",\"instructions\":")
+        std.json.push_str(mut inner, server_instructions(cfg))
+        return .Some(rpc_result(id_raw, bytes_to_str(inner), false, false))
+    }
+
+    // Check per-request protocol version for modern 2026-07-28 callers.
+    let req_ver: Option<str> = try {
+        match params.opt_field("_meta")? {
+            .Some(mc) => mc.opt_str("io.modelcontextprotocol/protocolVersion")?,
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let modern: bool = match req_ver {
+        .Some(v) => {
+            if v != MCP_VERSION {
+                return .Some(rpc_error(id_raw, -32022, "Unsupported protocol version: ${v}"))
+            }
+            true
+        },
+        .None => {
+            if !state.legacy {
+                return .Some(rpc_error(id_raw, -32022, "Unsupported protocol version"))
+            }
+            false
+        },
+    }
+
+    if method == "ping" {
+        return .Some(rpc_result(id_raw, "", false, modern))
+    }
+
+    if method == "tools/list" {
+        let inner: str = "\"tools\":${tools_list_json(cfg)}"
+        return .Some(rpc_result(id_raw, inner, true, modern))
+    }
+
+    if method == "tools/call" {
+        let .Some(tool_name) = opt_str(params, "name") else {
+            return .Some(rpc_error(id_raw, -32602, "Missing tool name"))
+        }
+        let args: std.json.Cursor = try {
+            match params.opt_field("arguments")? {
+                .Some(ac) => if ac.kind()? is .Object { ac } else { std.json.Cursor.new(empty_bytes) },
+                .None => std.json.Cursor.new(empty_bytes),
+            }
+        } catch {
+            std.json.Bad { .. } => return .Some(rpc_error(id_raw, -32602, "Invalid tool arguments")),
+        }
+        return match dispatch_tool(mut cfg, tool_name, args) {
+            .Ok(text) => .Some(tool_call_result(id_raw, text, false, modern)),
+            .Err(err) => .Some(tool_call_result(id_raw, err, true, modern)),
+        }
+    }
+
+    .Some(rpc_error(id_raw, -32601, "Method not found: ${method}"))
+}
+
+/// Pops one complete `\n`-terminated line from `buf`, leaving any remaining tail in `buf`.
+pub fn pop_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let view: [u8] = buf.view_of()
+    let n: u64 = view.len()
+    let nl: u64 = 0
+    let found: bool = false
+    while nl < n {
+        if view[nl] == '\n' {
+            found = true
+            break
+        }
+        nl += 1
+    }
+    if !found {
+        return .None
+    }
+    let line_end: u64 = if nl > 0 && view[nl - 1] == '\r' { nl - 1 } else { nl }
+    let line_bytes = std.bytes.Bytes.with_capacity(line_end)
+    let i: u64 = 0
+    while i < line_end {
+        line_bytes.push_byte(view[i])
+        i += 1
+    }
+    let rest = std.bytes.Bytes.with_capacity(n - nl - 1)
+    let j: u64 = nl + 1
+    while j < n {
+        rest.push_byte(view[j])
+        j += 1
+    }
+    buf.clear()
+    buf.push_bytes(rest.view_of())
+    .Some(bytes_to_str(line_bytes))
+}

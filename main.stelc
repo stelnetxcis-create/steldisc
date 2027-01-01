@@ -1,0 +1,95 @@
+namespace steldisc
+
+priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn serve_stdio(mut cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = SessionState { legacy: false }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 {
+            if !buf.is_empty() {
+                let tail: str = bytes_to_str(buf)
+                if handle_rpc_line(mut cfg, mut state, tail) is .Some(reply) {
+                    let _ = write_line(reply)
+                }
+            }
+            break
+        }
+        loop {
+            let .Some(line) = pop_line(mut buf) else {
+                break
+            }
+            if handle_rpc_line(mut cfg, mut state, line) is .Some(reply) {
+                if !write_line(reply) {
+                    return 0
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let _ = write_line("Usage: ${SERVER_NAME} [--http <ip:port>] [--version] [--help]")
+    let _ = write_line("  (no flags)         Run MCP server over stdio (local mode)")
+    let _ = write_line("  --http <ip:port>   Run stateless HTTP MCP server (POST /mcp, GET /healthz)")
+    let _ = write_line("  -V, --version      Print version and exit")
+    let _ = write_line("  -h, --help         Print this help and exit")
+}
+
+/// Entry point for `steldisc` (stdio or stateless `--http` MCP server).
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let args: Vec<str> = std.os.args()
+    let http_addr: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--version" || a == "-V" {
+            let _ = write_line("${SERVER_NAME} ${SERVER_VERSION} (mcp ${MCP_VERSION})")
+            return 0
+        } else if a == "--help" || a == "-h" {
+            print_usage()
+            return 0
+        } else if a == "--http" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("${SERVER_NAME}: --http requires an <ip:port> argument")
+                return 1
+            }
+            http_addr = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--http=") {
+            http_addr = substr(a, 7, a.len())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("${SERVER_NAME}: unknown argument '${a}' (try --help)")
+            return 1
+        }
+    }
+    let cfg: Config = match load_config() {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("${SERVER_NAME}: ${e}")
+            return 1
+        },
+    }
+    if !http_addr.is_empty() {
+        serve_http(mut cfg, http_addr)
+    } else {
+        serve_stdio(mut cfg)
+    }
+}

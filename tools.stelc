@@ -1,0 +1,787 @@
+namespace steldisc
+
+priv fn require_snowflake(args: std.json.Cursor, key: str) -> Result<str, str> {
+    let .Some(v) = opt_str(args, key) else {
+        return .Err("missing required string argument '${key}'")
+    }
+    let s: str = v.trim()
+    if !is_snowflake(s) {
+        return .Err("'${key}' must be a numeric snowflake ID, got '${s}'")
+    }
+    .Ok(move s)
+}
+
+priv fn format_resp(resp: HttpResponse) -> Result<str, str> {
+    if resp.status == 204 {
+        return .Ok("{\"ok\":true,\"status\":204}")
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        if resp.body.is_empty() {
+            return .Ok("{\"ok\":true,\"status\":${resp.status}}")
+        }
+        return .Ok(resp.body.clone())
+    }
+    .Err("Discord API HTTP ${resp.status}: ${resp.body}")
+}
+
+priv fn get_json(mut cfg: Config, path: str, retry_202: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let empty_files: Vec<str> = []
+    match discord_request(mut cfg, "GET", path, "", empty_files, retry_202) {
+        .Ok(r) => format_resp(r),
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn send_json(mut cfg: Config, method: str, path: str, body: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let empty_files: Vec<str> = []
+    match discord_request(mut cfg, method, path, body, empty_files, false) {
+        .Ok(r) => format_resp(r),
+        .Err(e) => .Err(move e),
+    }
+}
+
+/// Filters a Discord `/users/@me/guilds` JSON array to allowed guilds and adds `access` to each.
+pub fn format_guilds_response(cfg: Config, raw: str) -> Result<str, str> {
+    let bytes: [u8] = raw
+    let it = std.json.Cursor.new(bytes)
+    let arr = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    arr.push_byte('[')
+    let count: u64 = 0
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("unexpected JSON from /users/@me/guilds"),
+        }
+        let .Some(g) = next else { break }
+        let id: str = opt_str(g, "id") ?? ""
+        let .Some(acc) = access_for_guild(cfg, id) else {
+            continue
+        }
+        let go = JsonObj.new()
+        let fi: std.json.Cursor = g
+        loop {
+            let nf: Option<std.json.Field> = try {
+                fi.next_field()?
+            } catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(f) = nf else { break }
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+            if k == "access" {
+                continue
+            }
+            let vr: str = try { slice_to_str(f.value.raw()?) } catch { std.json.Bad { .. } => continue }
+            go.put_raw(k, vr)
+        }
+        go.put_str("access", access_name(acc))
+        if count > 0 {
+            arr.push_byte(',')
+        }
+        arr.push_str(go.finish())
+        count += 1
+    }
+    arr.push_byte(']')
+    let o = JsonObj.new()
+    if default_guild_id(cfg) is .Some(dg) {
+        o.put_str("default_guild_id", dg)
+    }
+    o.put_raw("guilds", bytes_to_str(arr))
+    .Ok(o.finish())
+}
+
+priv fn tool_list_guilds(mut cfg: Config) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let raw = match get_json(mut cfg, "/users/@me/guilds", false) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(move e),
+    }
+    format_guilds_response(cfg, raw)
+}
+
+priv fn tool_list_channels(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let gid = match resolve_guild_access(cfg, opt_str(args, "guild_id"), .ReadOnly) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(move e),
+    }
+    let raw = match get_json(mut cfg, "/guilds/${gid}/channels", false) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(move e),
+    }
+    let want_type: str = ascii_lower((opt_str(args, "type") ?? "").trim())
+    let want_q: str = ascii_lower((opt_str(args, "query") ?? "").trim())
+    let bytes: [u8] = raw
+    let it = std.json.Cursor.new(bytes)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_byte('[')
+    let count: u64 = 0
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Ok(raw),
+        }
+        let .Some(ch) = next else { break }
+        let id: str = opt_str(ch, "id") ?? ""
+        if !id.is_empty() {
+            cache_channel_guild(mut cfg, id, gid)
+        }
+        let tnum: u64 = opt_u64(ch, "type") ?? 999
+        let tname: str = channel_type_name(tnum)
+        if !want_type.is_empty() && tname != want_type {
+            continue
+        }
+        let name: str = opt_str(ch, "name") ?? ""
+        let topic: str = opt_str(ch, "topic") ?? ""
+        if !want_q.is_empty() {
+            if !ascii_lower(name).contains(want_q) && !ascii_lower(topic).contains(want_q) {
+                continue
+            }
+        }
+        let parent_id: str = opt_str(ch, "parent_id") ?? ""
+        let pos: u64 = opt_u64(ch, "position") ?? 0
+        let o = JsonObj.new()
+        o.put_str("id", id)
+        o.put_str("name", name)
+        o.put_str("type", tname)
+        o.put_u64("type_id", tnum)
+        if !parent_id.is_empty() {
+            o.put_str("parent_id", parent_id)
+        }
+        o.put_u64("position", pos)
+        if !topic.is_empty() {
+            o.put_str("topic", topic)
+        }
+        let tags_raw: Option<str> = try {
+            match ch.opt_field("available_tags")? {
+                .Some(tc) => .Some(slice_to_str(tc.raw()?)),
+                .None => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if tags_raw is .Some(tr) {
+            o.put_raw("available_tags", tr)
+        }
+        if count > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(o.finish())
+        count += 1
+    }
+    out.push_byte(']')
+    .Ok(bytes_to_str(out))
+}
+
+priv fn tool_list_threads(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let archived: bool = opt_bool(args, "archived") ?? false
+    if archived {
+        let cid = match require_snowflake(args, "channel_id") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(move e),
+        }
+        match require_channel_access(mut cfg, cid, .ReadOnly) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(move e),
+        }
+        let is_priv: bool = opt_bool(args, "private") ?? false
+        let scope: str = if is_priv { "private" } else { "public" }
+        let q = std.bytes.Bytes.new()
+        if opt_str(args, "before") is .Some(b) {
+            if !b.trim().is_empty() {
+                query_push(mut q, "before", b.trim())
+            }
+        }
+        if opt_u64(args, "limit") is .Some(lim) {
+            query_push_u64(mut q, "limit", lim)
+        }
+        let qs: str = bytes_to_str(q)
+        return get_json(mut cfg, "/channels/${cid}/threads/archived/${scope}${qs}", false)
+    }
+    let gid = match resolve_guild_access(cfg, opt_str(args, "guild_id"), .ReadOnly) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(move e),
+    }
+    let raw = match get_json(mut cfg, "/guilds/${gid}/threads/active", false) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(move e),
+    }
+    let filter_cid: str = (opt_str(args, "channel_id") ?? "").trim()
+    if !filter_cid.is_empty() && !is_snowflake(filter_cid) {
+        return .Err("invalid channel_id snowflake: ${filter_cid}")
+    }
+    let bytes: [u8] = raw
+    let root = std.json.Cursor.new(bytes)
+    let it: std.json.Cursor = try {
+        root.field("threads")?
+    } catch {
+        std.json.Bad { .. } => return .Ok(raw),
+    }
+    let out = std.bytes.Bytes.with_capacity(if filter_cid.is_empty() { 0 } else { raw.len() })
+    if !filter_cid.is_empty() {
+        out.push_str("{\"threads\":[")
+    }
+    let count: u64 = 0
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Ok(raw),
+        }
+        let .Some(th) = next else { break }
+        let tid: str = opt_str(th, "id") ?? ""
+        if !tid.is_empty() {
+            cache_channel_guild(mut cfg, tid, gid)
+        }
+        if filter_cid.is_empty() {
+            continue
+        }
+        let pid: str = opt_str(th, "parent_id") ?? ""
+        if pid != filter_cid {
+            continue
+        }
+        let th_raw: str = try {
+            slice_to_str(th.raw()?)
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        if count > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(th_raw)
+        count += 1
+    }
+    if filter_cid.is_empty() {
+        return .Ok(raw)
+    }
+    out.push_str("]}")
+    .Ok(bytes_to_str(out))
+}
+
+priv fn push_list_param(mut q: std.bytes.Bytes, args: std.json.Cursor, key: str) -> Result<(), str> {
+    let items = match opt_str_list(args, key) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        query_push(mut q, key, items[i])
+        i += 1
+    }
+    .Ok(())
+}
+
+/// Builds the query string for `search_messages` (exposed for unit tests).
+pub fn build_search_query(args: std.json.Cursor) -> Result<str, str> {
+    let q = std.bytes.Bytes.with_capacity(128)
+    if opt_str(args, "content") is .Some(v) {
+        if !v.is_empty() {
+            query_push(mut q, "content", v)
+        }
+    }
+    if opt_u64(args, "slop") is .Some(v) {
+        query_push_u64(mut q, "slop", v)
+    }
+    match push_list_param(mut q, args, "channel_id") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match push_list_param(mut q, args, "author_id") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match push_list_param(mut q, args, "author_type") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match push_list_param(mut q, args, "mentions") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match push_list_param(mut q, args, "has") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    if opt_bool(args, "pinned") is .Some(v) {
+        query_push_bool(mut q, "pinned", v)
+    }
+    if opt_str(args, "after") is .Some(v) {
+        if !v.trim().is_empty() {
+            let sf = match to_snowflake(v) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+            query_push(mut q, "min_id", sf)
+        }
+    }
+    if opt_str(args, "before") is .Some(v) {
+        if !v.trim().is_empty() {
+            let sf = match to_snowflake(v) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+            query_push(mut q, "max_id", sf)
+        }
+    }
+    if opt_str(args, "sort_by") is .Some(v) {
+        if !v.is_empty() {
+            query_push(mut q, "sort_by", v)
+        }
+    }
+    if opt_str(args, "sort_order") is .Some(v) {
+        if !v.is_empty() {
+            query_push(mut q, "sort_order", v)
+        }
+    }
+    if opt_u64(args, "limit") is .Some(v) {
+        query_push_u64(mut q, "limit", std.num.clamp(v, 1, 25))
+    }
+    if opt_u64(args, "offset") is .Some(v) {
+        query_push_u64(mut q, "offset", std.num.clamp(v, 0, 9975))
+    }
+    if opt_bool(args, "include_nsfw") is .Some(v) {
+        query_push_bool(mut q, "include_nsfw", v)
+    }
+    .Ok(bytes_to_str(q))
+}
+
+priv fn tool_search_messages(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let gid = match resolve_guild_access(cfg, opt_str(args, "guild_id"), .ReadOnly) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(move e),
+    }
+    let qs = match build_search_query(args) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(move e),
+    }
+    get_json(mut cfg, "/guilds/${gid}/messages/search${qs}", true)
+}
+
+priv fn tool_read_messages(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    match require_channel_access(mut cfg, cid, .ReadOnly) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    if opt_str(args, "message_id") is .Some(mid_raw) {
+        let mid: str = mid_raw.trim()
+        if !mid.is_empty() {
+            if !is_snowflake(mid) {
+                return .Err("invalid message_id snowflake: ${mid}")
+            }
+            return get_json(mut cfg, "/channels/${cid}/messages/${mid}", false)
+        }
+    }
+    let q = std.bytes.Bytes.new()
+    let lim: u64 = std.num.clamp(opt_u64(args, "limit") ?? 50, 1, 100)
+    query_push_u64(mut q, "limit", lim)
+    if opt_str(args, "before") is .Some(v) {
+        if !v.trim().is_empty() {
+            let sf = match to_snowflake(v) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+            query_push(mut q, "before", sf)
+        }
+    }
+    if opt_str(args, "after") is .Some(v) {
+        if !v.trim().is_empty() {
+            let sf = match to_snowflake(v) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+            query_push(mut q, "after", sf)
+        }
+    }
+    if opt_str(args, "around") is .Some(v) {
+        let s: str = v.trim()
+        if !s.is_empty() {
+            if !is_snowflake(s) {
+                return .Err("invalid around snowflake: ${s}")
+            }
+            query_push(mut q, "around", s)
+        }
+    }
+    let qs: str = bytes_to_str(q)
+    get_json(mut cfg, "/channels/${cid}/messages${qs}", false)
+}
+
+priv fn tool_send_message(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    let guild_access = match require_channel_access(mut cfg, cid, .Message) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(move e),
+    }
+    let mention_everyone: bool = opt_bool(args, "mention_everyone") ?? false
+    if mention_everyone && !(guild_access is .Admin) {
+        return .Err("permission denied: mention_everyone requires 'admin' access on this guild")
+    }
+    let files = match opt_str_list(args, "file_paths") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    if !files.is_empty() {
+        if !cfg.local_files {
+            return .Err("permission denied: file_paths is disabled in HTTP mode")
+        }
+        if !(guild_access is .Admin) {
+            return .Err("permission denied: file_paths requires 'admin' access on this guild")
+        }
+    }
+    let content: str = opt_str(args, "content") ?? ""
+    if content.is_empty() && files.is_empty() {
+        return .Err("send_message requires non-empty 'content' or 'file_paths'")
+    }
+    let o = JsonObj.new()
+    if !content.is_empty() {
+        o.put_str("content", content)
+    }
+    if opt_str(args, "reply_to") is .Some(r_raw) {
+        let r: str = r_raw.trim()
+        if !r.is_empty() {
+            if !is_snowflake(r) {
+                return .Err("invalid reply_to snowflake: ${r}")
+            }
+            let mr = JsonObj.new()
+            mr.put_str("message_id", r)
+            mr.put_bool("fail_if_not_exists", true)
+            o.put_raw("message_reference", mr.finish())
+        }
+    }
+    let mention_replied: bool = opt_bool(args, "mention_replied_user") ?? false
+    let am = JsonObj.new()
+    if mention_everyone {
+        am.put_raw("parse", "[\"users\",\"roles\",\"everyone\"]")
+    } else {
+        am.put_raw("parse", "[\"users\"]")
+    }
+    am.put_bool("replied_user", mention_replied)
+    o.put_raw("allowed_mentions", am.finish())
+    let flags: u64 = 0
+    if opt_bool(args, "suppress_embeds") ?? false {
+        flags = flags | 4
+    }
+    if opt_bool(args, "silent") ?? false {
+        flags = flags | 4096
+    }
+    if flags > 0 {
+        o.put_u64("flags", flags)
+    }
+    let body: str = o.finish()
+    match discord_request(mut cfg, "POST", "/channels/${cid}/messages", body, files, false) {
+        .Ok(r) => format_resp(r),
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn cache_created_thread(mut cfg: Config, raw: str) {
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let tid: str = opt_str(c, "id") ?? ""
+    let gid: str = opt_str(c, "guild_id") ?? ""
+    if is_snowflake(tid) && is_snowflake(gid) {
+        cache_channel_guild(mut cfg, tid, gid)
+    }
+}
+
+priv fn tool_create_thread(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    match require_channel_access(mut cfg, cid, .Message) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    let name: str = (opt_str(args, "name") ?? "").trim()
+    if name.is_empty() {
+        return .Err("missing required string argument 'name'")
+    }
+    let o = JsonObj.new()
+    o.put_str("name", name)
+    if opt_u64(args, "auto_archive_duration") is .Some(d) {
+        o.put_u64("auto_archive_duration", d)
+    }
+    if opt_str(args, "message_id") is .Some(mid_raw) {
+        let mid: str = mid_raw.trim()
+        if !mid.is_empty() {
+            if !is_snowflake(mid) {
+                return .Err("invalid message_id snowflake: ${mid}")
+            }
+            let res = send_json(mut cfg, "POST", "/channels/${cid}/messages/${mid}/threads", o.finish())
+            if res is .Ok(raw) {
+                cache_created_thread(mut cfg, raw)
+            }
+            return res
+        }
+    }
+    let content: str = opt_str(args, "content") ?? ""
+    if !content.is_empty() {
+        let msg = JsonObj.new()
+        msg.put_str("content", content)
+        msg.put_raw("allowed_mentions", "{\"parse\":[\"users\"]}")
+        o.put_raw("message", msg.finish())
+        let tags = match opt_str_list(args, "applied_tags") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(move e),
+        }
+        if !tags.is_empty() {
+            o.put_raw("applied_tags", encode_str_array(tags))
+        }
+    } else {
+        let is_priv: bool = opt_bool(args, "private") ?? false
+        o.put_u64("type", if is_priv { 12 } else { 11 })
+    }
+    let res = send_json(mut cfg, "POST", "/channels/${cid}/threads", o.finish())
+    if res is .Ok(raw) {
+        cache_created_thread(mut cfg, raw)
+    }
+    res
+}
+
+priv fn tool_edit_message(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let mid = match require_snowflake(args, "message_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    match require_channel_access(mut cfg, cid, .Message) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    let .Some(content) = opt_str(args, "content") else {
+        return .Err("missing required string argument 'content'")
+    }
+    let o = JsonObj.new()
+    o.put_str("content", content)
+    o.put_raw("allowed_mentions", "{\"parse\":[\"users\"]}")
+    if opt_bool(args, "suppress_embeds") is .Some(se) {
+        o.put_u64("flags", if se { 4 } else { 0 })
+    }
+    send_json(mut cfg, "PATCH", "/channels/${cid}/messages/${mid}", o.finish())
+}
+
+priv fn tool_delete_message(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let mid = match require_snowflake(args, "message_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    match require_channel_access(mut cfg, cid, .Admin) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    send_json(mut cfg, "DELETE", "/channels/${cid}/messages/${mid}", "")
+}
+
+priv fn tool_list_reactions(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let mid = match require_snowflake(args, "message_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let emoji_raw: str = (opt_str(args, "emoji") ?? "").trim()
+    if emoji_raw.is_empty() {
+        return .Err("missing required string argument 'emoji'")
+    }
+    match require_channel_access(mut cfg, cid, .ReadOnly) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    let emoji_enc: str = url_encode(emoji_raw)
+    let lim: u64 = std.num.clamp(opt_u64(args, "limit") ?? 25, 1, 100)
+    get_json(mut cfg, "/channels/${cid}/messages/${mid}/reactions/${emoji_enc}?limit=${lim}", false)
+}
+
+priv fn tool_react(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cid = match require_snowflake(args, "channel_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let mid = match require_snowflake(args, "message_id") { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let emoji_raw: str = (opt_str(args, "emoji") ?? "").trim()
+    if emoji_raw.is_empty() {
+        return .Err("missing required string argument 'emoji'")
+    }
+    let action: str = ascii_lower((opt_str(args, "action") ?? "add").trim())
+    if action != "add" && action != "remove" {
+        return .Err("invalid react action '${action}' (expected add or remove; use list_reactions to read)")
+    }
+    match require_channel_access(mut cfg, cid, .Message) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    let emoji_enc: str = url_encode(emoji_raw)
+    if action == "add" {
+        send_json(mut cfg, "PUT", "/channels/${cid}/messages/${mid}/reactions/${emoji_enc}/@me", "")
+    } else {
+        send_json(mut cfg, "DELETE", "/channels/${cid}/messages/${mid}/reactions/${emoji_enc}/@me", "")
+    }
+}
+
+priv fn tool_list_members(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let gid = match resolve_guild_access(cfg, opt_str(args, "guild_id"), .ReadOnly) { .Ok(g) => g, .Err(e) => return .Err(move e) }
+    if opt_str(args, "user_id") is .Some(uid_raw) {
+        let uid: str = uid_raw.trim()
+        if !uid.is_empty() {
+            if !is_snowflake(uid) {
+                return .Err("invalid user_id snowflake: ${uid}")
+            }
+            return get_json(mut cfg, "/guilds/${gid}/members/${uid}", false)
+        }
+    }
+    let lim: u64 = std.num.clamp(opt_u64(args, "limit") ?? 50, 1, 1000)
+    let q = std.bytes.Bytes.new()
+    if opt_str(args, "query") is .Some(qr) {
+        let qt: str = qr.trim()
+        if !qt.is_empty() {
+            query_push(mut q, "query", qt)
+            query_push_u64(mut q, "limit", lim)
+            let qs: str = bytes_to_str(q)
+            return get_json(mut cfg, "/guilds/${gid}/members/search${qs}", false)
+        }
+    }
+    query_push_u64(mut q, "limit", lim)
+    if opt_str(args, "after") is .Some(a_raw) {
+        let a: str = a_raw.trim()
+        if !a.is_empty() {
+            if !is_snowflake(a) {
+                return .Err("invalid after snowflake: ${a}")
+            }
+            query_push(mut q, "after", a)
+        }
+    }
+    let qs: str = bytes_to_str(q)
+    get_json(mut cfg, "/guilds/${gid}/members${qs}", false)
+}
+
+priv fn tool_list_emojis(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let gid = match resolve_guild_access(cfg, opt_str(args, "guild_id"), .ReadOnly) { .Ok(g) => g, .Err(e) => return .Err(move e) }
+    let raw = match get_json(mut cfg, "/guilds/${gid}/emojis", false) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+    let want_q: str = ascii_lower((opt_str(args, "query") ?? "").trim())
+    if want_q.is_empty() {
+        return .Ok(raw)
+    }
+    let bytes: [u8] = raw
+    let it = std.json.Cursor.new(bytes)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_byte('[')
+    let count: u64 = 0
+    loop {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Ok(raw) }
+        let .Some(em) = next else { break }
+        let name: str = opt_str(em, "name") ?? ""
+        if !ascii_lower(name).contains(want_q) {
+            continue
+        }
+        let em_raw: str = try { slice_to_str(em.raw()?) } catch { std.json.Bad { .. } => continue }
+        if count > 0 { out.push_byte(',') }
+        out.push_str(em_raw)
+        count += 1
+    }
+    out.push_byte(']')
+    .Ok(bytes_to_str(out))
+}
+
+priv fn tool_read_attachment(cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process } {
+    let url: str = (opt_str(args, "url") ?? "").trim()
+    if url.is_empty() {
+        return .Err("missing required string argument 'url'")
+    }
+    let save_path: str = (opt_str(args, "save_path") ?? "").trim()
+    if !save_path.is_empty() && !allow_local_files(cfg) {
+        return .Err("permission denied: save_path requires admin access in stdio mode")
+    }
+    discord_download_cdn(cfg, url, save_path)
+}
+
+priv fn append_query_object(mut q: std.bytes.Bytes, qc: std.json.Cursor) -> Result<(), str> {
+    let it: std.json.Cursor = qc
+    loop {
+        let next: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("'query' must be a JSON object"),
+        }
+        let .Some(f) = next else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("invalid query key") }
+        let k: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err("invalid query value") }
+        match k {
+            .Null => {},
+            .Str => {
+                let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid query string") }
+                query_push(mut q, key, v)
+            },
+            .Bool | .Number => {
+                let v: str = try { slice_to_str(f.value.raw()?) } catch { std.json.Bad { .. } => return .Err("invalid query scalar") }
+                query_push(mut q, key, v)
+            },
+            .Array => {
+                let ai: std.json.Cursor = f.value
+                loop {
+                    let an: Option<std.json.Cursor> = try { ai.next_elem()? } catch { std.json.Bad { .. } => return .Err("invalid query array") }
+                    let .Some(el) = an else { break }
+                    let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return .Err("invalid query element") }
+                    if ek is .Str {
+                        let v: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid query element") }
+                        query_push(mut q, key, v)
+                    } else {
+                        let v: str = try { slice_to_str(el.raw()?) } catch { std.json.Bad { .. } => return .Err("invalid query element") }
+                        query_push(mut q, key, v)
+                    }
+                }
+            },
+            .Object => return .Err("nested objects are not supported in 'query'"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn tool_request(mut cfg: Config, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !(max_access(cfg) is .Admin) {
+        return .Err("permission denied: 'admin' access is required for request")
+    }
+    let method: str = ascii_upper((opt_str(args, "method") ?? "").trim())
+    if method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" {
+        return .Err("method must be GET, POST, PUT, PATCH, or DELETE")
+    }
+    let path: str = (opt_str(args, "path") ?? "").trim()
+    if !is_safe_api_path(path) {
+        return .Err("path must start with '/' and contain no '..', '//', encoded traversal, or whitespace")
+    }
+    match require_request_access(mut cfg, method, path) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(move e),
+    }
+    let q = std.bytes.Bytes.new()
+    let qf: Option<std.json.Cursor> = try { args.opt_field("query")? } catch { std.json.Bad { .. } => .None }
+    if qf is .Some(qc) {
+        let qk: std.json.Kind = try { qc.kind()? } catch { std.json.Bad { .. } => .Null }
+        if !(qk is .Null) {
+            if path.contains("?") {
+                return .Err("do not pass both '?' in path and a 'query' object")
+            }
+            match append_query_object(mut q, qc) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(move e),
+            }
+        }
+    }
+    let body: str = try {
+        match args.opt_field("body")? {
+            .Some(bc) => if bc.kind()? is .Null { "" } else { slice_to_str(bc.raw()?) },
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in 'body'"),
+    }
+    let qs: str = bytes_to_str(q)
+    send_json(mut cfg, method, "${path}${qs}", body)
+}
+
+/// Dispatches a `tools/call` invocation by tool name.
+pub fn dispatch_tool(
+    mut cfg: Config,
+    name: str,
+    args: std.json.Cursor,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if name == "list_guilds" {
+        tool_list_guilds(mut cfg)
+    } else if name == "list_channels" {
+        tool_list_channels(mut cfg, args)
+    } else if name == "list_threads" {
+        tool_list_threads(mut cfg, args)
+    } else if name == "search_messages" {
+        tool_search_messages(mut cfg, args)
+    } else if name == "read_messages" {
+        tool_read_messages(mut cfg, args)
+    } else if name == "list_members" {
+        tool_list_members(mut cfg, args)
+    } else if name == "list_emojis" {
+        tool_list_emojis(mut cfg, args)
+    } else if name == "list_reactions" {
+        tool_list_reactions(mut cfg, args)
+    } else if name == "read_attachment" {
+        tool_read_attachment(cfg, args)
+    } else if name == "send_message" {
+        tool_send_message(mut cfg, args)
+    } else if name == "create_thread" {
+        tool_create_thread(mut cfg, args)
+    } else if name == "edit_message" {
+        tool_edit_message(mut cfg, args)
+    } else if name == "react" {
+        tool_react(mut cfg, args)
+    } else if name == "delete_message" {
+        tool_delete_message(mut cfg, args)
+    } else if name == "request" {
+        tool_request(mut cfg, args)
+    } else {
+        .Err("unknown tool: ${name}")
+    }
+}

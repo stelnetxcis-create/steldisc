@@ -1,0 +1,359 @@
+namespace steldisc
+
+priv fn test_config(guilds_spec: str, local_files: bool) -> Config {
+    let guilds: Vec<GuildRule> = match parse_guilds(guilds_spec) {
+        .Ok(g) => g,
+        .Err(_) => [],
+    }
+    let cache: Vec<ChannelGuild> = []
+    Config {
+        token: "test.token.value",
+        token_file: "/secrets/bot.token",
+        http_token: "http-secret-token",
+        http_token_file: "/secrets/http.token",
+        guilds: move guilds,
+        channel_cache: move cache,
+        local_files: local_files,
+        api_base: "https://discord.com/api/v10",
+        curl_bin: "curl",
+        temp_dir: ".",
+        seq: 0,
+    }
+}
+
+priv fn count_tools(json_reply: str) -> u64 {
+    let bytes: [u8] = json_reply
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let arr = c.field("result")?.field("tools")?
+        let n: u64 = 0
+        while arr.next_elem()? is .Some(_) {
+            n += 1
+        }
+        n
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn find_tool_raw(json_reply: str, want: str) -> Option<str> {
+    let bytes: [u8] = json_reply
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let arr = c.field("result")?.field("tools")?
+        loop {
+            let .Some(t) = arr.next_elem()? else { break }
+            if (opt_str(t, "name") ?? "") == want {
+                return .Some(slice_to_str(t.raw()?))
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+test "url_encode and query builder" {
+    assert url_encode("hello world!") == "hello%20world%21"
+    assert url_encode("wave:12345") == "wave%3A12345"
+    assert url_encode("a-b_c.d~e") == "a-b_c.d~e"
+    let q = std.bytes.Bytes.new()
+    query_push(mut q, "content", "release notes")
+    query_push_u64(mut q, "limit", 10)
+    query_push_bool(mut q, "pinned", false)
+    assert bytes_to_str(q) == "?content=release%20notes&limit=10&pinned=false"
+}
+
+test "to_snowflake handles snowflakes, dates, and rfc3339" {
+    assert to_snowflake("123456789012345678") is .Ok(v) && v == "123456789012345678"
+    assert to_snowflake("2015-01-01T00:00:00Z") is .Ok(v0) && v0 == "0"
+    assert to_snowflake("2015-01-01T00:00:01Z") is .Ok(v1) && v1 == "4194304000"
+    assert to_snowflake("2015-01-02") is .Ok(v2) && v2 == "362387865600000"
+    assert to_snowflake("not-a-date") is .Err(_)
+}
+
+test "path, cdn, const_time_eq, and redact" {
+    assert is_safe_api_path("/guilds/123/channels")
+    assert is_safe_api_path("/guilds/123/messages/search?content=wait...")
+    assert is_safe_api_path("/guilds/123/messages/search?content=foo..bar")
+    assert !is_safe_api_path("guilds/123")
+    assert !is_safe_api_path("//evil.com/x")
+    assert !is_safe_api_path("/guilds//123")
+    assert !is_safe_api_path("/guilds/../users")
+    assert !is_safe_api_path("/guilds/%2e%2e/users")
+    assert !is_safe_api_path("/guilds/%2E%2e/users")
+    assert !is_safe_api_path("/guilds/123%2f..%2fusers")
+    assert !is_safe_api_path("/guilds/123%5cusers")
+    assert !is_safe_api_path("/guilds/123\\users")
+    assert !is_safe_api_path("/guilds/123#frag")
+    assert is_discord_cdn_url("https://cdn.discordapp.com/attachments/1/2/a.txt?ex=1")
+    assert is_discord_cdn_url("https://media.discordapp.net/attachments/1/2/a.png")
+    assert !is_discord_cdn_url("http://cdn.discordapp.com/attachments/1/2/a.txt")
+    assert !is_discord_cdn_url("https://evil.example/a.txt")
+    assert const_time_eq("secret", "secret")
+    assert !const_time_eq("secret", "secrex")
+    assert !const_time_eq("secret", "short")
+    assert redact("err: test.token.value failed", "test.token.value") == "err: [redacted] failed"
+    assert redact("err: ok", "") == "err: ok"
+}
+
+test "parse_guilds covers all permutations" {
+    assert parse_guilds("") is .Ok(e) && e.len() == 0
+    assert parse_guilds("   ") is .Ok(e2) && e2.len() == 0
+
+    let .Ok(one) = parse_guilds("111") else { assert false; return }
+    assert one.len() == 1 && one[0].id == "111" && (one[0].access is .ReadOnly)
+
+    let .Ok(mixed) = parse_guilds(" 111:readonly , 222:message , 333:ADMIN ") else { assert false; return }
+    assert mixed.len() == 3
+    assert mixed[0].access is .ReadOnly
+    assert mixed[1].access is .Message
+    assert mixed[2].access is .Admin
+
+    assert parse_guilds("111:readonly,111:admin") is .Err(_)
+    assert parse_guilds("abc:readonly") is .Err(_)
+    assert parse_guilds("111:foo") is .Err(_)
+    assert parse_guilds("111:") is .Err(_)
+    assert parse_guilds("111:readonly:extra") is .Err(_)
+}
+
+test "resolve_guild_access and default_guild_id" {
+    // Unset -> all guilds readonly, guild_id required.
+    let open = test_config("", true)
+    assert default_guild_id(open) is .None
+    assert max_access(open) is .ReadOnly
+    assert resolve_guild_access(open, .None, .ReadOnly) is .Err(_)
+    assert resolve_guild_access(open, .Some("555"), .ReadOnly) is .Ok(g) && g == "555"
+    assert resolve_guild_access(open, .Some("555"), .Message) is .Err(_)
+
+    // Single guild -> auto-default.
+    let single = test_config("111:admin", true)
+    assert default_guild_id(single) is .Some(d) && d == "111"
+    assert resolve_guild_access(single, .None, .Admin) is .Ok(g1) && g1 == "111"
+    assert resolve_guild_access(single, .Some("999"), .ReadOnly) is .Err(_)
+    assert resolve_guild_access(single, .Some("abc"), .ReadOnly) is .Err(_)
+
+    // Multiple guilds -> guild_id required, per-guild tier enforced.
+    let multi = test_config("111:readonly,222:message", true)
+    assert default_guild_id(multi) is .None
+    assert max_access(multi) is .Message
+    assert resolve_guild_access(multi, .None, .ReadOnly) is .Err(_)
+    assert resolve_guild_access(multi, .Some("111"), .ReadOnly) is .Ok(_)
+    assert resolve_guild_access(multi, .Some("111"), .Message) is .Err(_)
+    assert resolve_guild_access(multi, .Some("222"), .Message) is .Ok(_)
+    assert resolve_guild_access(multi, .Some("222"), .Admin) is .Err(_)
+}
+
+test "format_guilds_response filters and attaches access" {
+    let cfg = test_config("111:readonly,222:message", false)
+    let raw = "[{\"id\":\"111\",\"name\":\"One\"},{\"id\":\"999\",\"name\":\"Other\"},{\"id\":\"222\",\"name\":\"Two\"}]"
+    let .Ok(out) = format_guilds_response(cfg, raw) else { assert false; return }
+    assert out.contains("\"id\":\"111\"")
+    assert out.contains("\"access\":\"readonly\"")
+    assert out.contains("\"id\":\"222\"")
+    assert out.contains("\"access\":\"message\"")
+    assert !out.contains("999")
+    assert !out.contains("default_guild_id")
+}
+
+test "classify_request_path scopes raw request" {
+    assert classify_request_path("GET", "/guilds/123/roles") is .Guild { id } && id == "123"
+    assert classify_request_path("GET", "/guilds/123?with_counts=true") is .Guild { id } && id == "123"
+    assert classify_request_path("POST", "/channels/456/pins/789") is .Channel { id } && id == "456"
+    assert classify_request_path("GET", "/users/@me") is .UserRead
+    assert classify_request_path("GET", "/users/123") is .UserRead
+    assert classify_request_path("PATCH", "/users/@me") is .Denied
+    assert classify_request_path("POST", "/users/@me/channels") is .Denied
+    assert classify_request_path("GET", "/webhooks/123") is .Denied
+    assert classify_request_path("GET", "/guilds/notanid/roles") is .Denied
+}
+
+test "parse_curl_output, retry_after, and build_curl_config" {
+    let raw = "{\"ok\":true}\n__DISCORD_MCP_STATUS__:200"
+    let .Ok(r) = parse_curl_output(raw) else { assert false; return }
+    assert r.status == 200
+    assert r.body == "{\"ok\":true}"
+    assert parse_retry_after_ms("{\"retry_after\":1.5}", 2000, 250, 10000) == 1600
+    assert parse_retry_after_ms("{\"retry_after\":0}", 2000, 1000, 5000) == 1000
+    assert parse_retry_after_ms("{\"retry_after\":99}", 2000, 1000, 5000) == 5000
+
+    let files: Vec<str> = []
+    let req = CurlRequest { token: "tok\"1", method: "PUT", url: "https://discord.com/api/v10/x", body_file: "" }
+    let cfg = build_curl_config(req, files)
+    assert cfg.contains("globoff\n")
+    assert cfg.contains("proto = \"=https\"\n")
+    assert cfg.contains("Authorization: Bot tok\\\"1")
+    assert cfg.contains("stelnetxcis-create/steldisc, 0.2.0")
+    assert cfg.contains("Content-Length: 0")
+    assert cfg.contains("request = \"PUT\"")
+}
+
+test "pop_line and build_search_query" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"a\":1}\r\n{\"b\":2}\npartial")
+    assert pop_line(mut b) is .Some(l1) && l1 == "{\"a\":1}"
+    assert pop_line(mut b) is .Some(l2) && l2 == "{\"b\":2}"
+    assert pop_line(mut b) is .None
+    assert bytes_to_str(b) == "partial"
+
+    let raw = "{\"content\":\"hello\",\"channel_id\":[\"11\",\"22\"],\"after\":\"2015-01-01T00:00:01Z\",\"limit\":50}"
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let .Ok(qs) = build_search_query(c) else { assert false; return }
+    assert qs == "?content=hello&channel_id=11&channel_id=22&min_id=4194304000&limit=25"
+}
+
+test "tools/list filtering and annotations across all tiers and transports" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+
+        // readonly: 9 tools, list_reactions present, read_attachment readOnlyHint=true, no save_path
+        let ro = test_config("111:readonly", true)
+        let st = SessionState { legacy: false }
+        let .Some(ro_tl) = handle_rpc_line(mut ro, mut st, req) else { assert false; return }
+        assert count_tools(ro_tl) == 9
+        assert find_tool_raw(ro_tl, "list_reactions") is .Some(lr) && lr.contains("\"readOnlyHint\":true")
+        assert find_tool_raw(ro_tl, "send_message") is .None
+        assert find_tool_raw(ro_tl, "request") is .None
+        let .Some(ro_att) = find_tool_raw(ro_tl, "read_attachment") else { assert false; return }
+        assert ro_att.contains("\"readOnlyHint\":true")
+        assert !ro_att.contains("save_path")
+
+        // message: 13 tools, send_message has no mention_everyone or file_paths
+        let msg = test_config("111:message", true)
+        let .Some(msg_tl) = handle_rpc_line(mut msg, mut st, req) else { assert false; return }
+        assert count_tools(msg_tl) == 13
+        let .Some(sm) = find_tool_raw(msg_tl, "send_message") else { assert false; return }
+        assert sm.contains("\"readOnlyHint\":false")
+        assert !sm.contains("mention_everyone")
+        assert !sm.contains("file_paths")
+        assert find_tool_raw(msg_tl, "delete_message") is .None
+        assert find_tool_raw(msg_tl, "request") is .None
+
+        // admin HTTP: 15 tools, mention_everyone yes, file_paths/save_path no
+        let adm_http = test_config("111:admin", false)
+        let .Some(ah_tl) = handle_rpc_line(mut adm_http, mut st, req) else { assert false; return }
+        assert count_tools(ah_tl) == 15
+        let .Some(ah_sm) = find_tool_raw(ah_tl, "send_message") else { assert false; return }
+        assert ah_sm.contains("mention_everyone")
+        assert !ah_sm.contains("file_paths")
+        let .Some(ah_att) = find_tool_raw(ah_tl, "read_attachment") else { assert false; return }
+        assert ah_att.contains("\"readOnlyHint\":true")
+        assert !ah_att.contains("save_path")
+        let .Some(ah_del) = find_tool_raw(ah_tl, "delete_message") else { assert false; return }
+        assert ah_del.contains("\"destructiveHint\":true")
+
+        // admin stdio: 15 tools, file_paths and save_path yes, read_attachment readOnlyHint=false
+        let adm_stdio = test_config("111:admin", true)
+        let .Some(as_tl) = handle_rpc_line(mut adm_stdio, mut st, req) else { assert false; return }
+        assert count_tools(as_tl) == 15
+        let .Some(as_sm) = find_tool_raw(as_tl, "send_message") else { assert false; return }
+        assert as_sm.contains("file_paths")
+        let .Some(as_att) = find_tool_raw(as_tl, "read_attachment") else { assert false; return }
+        assert as_att.contains("\"readOnlyHint\":false")
+        assert as_att.contains("save_path")
+    }
+}
+
+test "mcp protocol and per-guild permission enforcement without spawning curl" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+        let cfg = test_config("111:readonly,222:message,333:admin", false)
+        cache_channel_guild(mut cfg, "1001", "111")
+        cache_channel_guild(mut cfg, "2002", "222")
+        cache_channel_guild(mut cfg, "3003", "333")
+        cache_channel_guild(mut cfg, "9009", "999")
+        let st = SessionState { legacy: false }
+
+        // server/discover + version check + notification
+        let .Some(disc) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}") else { assert false; return }
+        assert disc.contains("\"supportedVersions\":[\"2026-07-28\"]")
+        assert disc.contains("\"name\":\"steldisc\"")
+        let .Some(bad_ver) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}") else { assert false; return }
+        assert bad_ver.contains("-32022")
+        assert handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}") is .None
+
+        // Unlisted guild channel blocked on read.
+        let .Some(r_unlisted) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_messages\",\"arguments\":{\"channel_id\":\"9009\"},${meta}}}") else { assert false; return }
+        assert r_unlisted.contains("\"isError\":true") && r_unlisted.contains("not in DISCORD_GUILDS")
+
+        // send_message blocked on readonly guild 111.
+        let .Some(r_ro) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"channel_id\":\"1001\",\"content\":\"hi\"},${meta}}}") else { assert false; return }
+        assert r_ro.contains("\"isError\":true") && r_ro.contains("'readonly'")
+
+        // mention_everyone and delete_message blocked on message guild 222.
+        let .Some(r_me) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"channel_id\":\"2002\",\"content\":\"hi\",\"mention_everyone\":true},${meta}}}") else { assert false; return }
+        assert r_me.contains("\"isError\":true") && r_me.contains("mention_everyone")
+        let .Some(r_del) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_message\",\"arguments\":{\"channel_id\":\"2002\",\"message_id\":\"1\"},${meta}}}") else { assert false; return }
+        assert r_del.contains("\"isError\":true") && r_del.contains("'admin'")
+
+        // file_paths and save_path blocked in HTTP mode even on admin guild 333.
+        let .Some(r_fp) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"channel_id\":\"3003\",\"file_paths\":[\"/etc/passwd\"]},${meta}}}") else { assert false; return }
+        assert r_fp.contains("\"isError\":true") && r_fp.contains("HTTP mode")
+        let .Some(r_sp) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"read_attachment\",\"arguments\":{\"url\":\"https://cdn.discordapp.com/attachments/1/2/a.txt\",\"save_path\":\"/tmp/x\"},${meta}}}") else { assert false; return }
+        assert r_sp.contains("\"isError\":true") && r_sp.contains("save_path")
+
+        // react(action=list) rejected in favor of list_reactions.
+        let .Some(r_rl) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"react\",\"arguments\":{\"channel_id\":\"2002\",\"message_id\":\"1\",\"emoji\":\"ok\",\"action\":\"list\"},${meta}}}") else { assert false; return }
+        assert r_rl.contains("\"isError\":true") && r_rl.contains("list_reactions")
+
+        // request blocked on non-admin guild and unscoped /webhooks path.
+        let .Some(r_req1) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"request\",\"arguments\":{\"method\":\"GET\",\"path\":\"/guilds/111/webhooks\"},${meta}}}") else { assert false; return }
+        assert r_req1.contains("\"isError\":true") && r_req1.contains("'admin'")
+        let .Some(r_req2) = handle_rpc_line(mut cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"request\",\"arguments\":{\"method\":\"GET\",\"path\":\"/webhooks/123\"},${meta}}}") else { assert false; return }
+        assert r_req2.contains("\"isError\":true")
+
+        // Uploading configured token file is blocked even in admin stdio mode.
+        let adm = test_config("333:admin", true)
+        cache_channel_guild(mut adm, "3003", "333")
+        let .Some(r_tok) = handle_rpc_line(mut adm, mut st, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"channel_id\":\"3003\",\"file_paths\":[\"/secrets/bot.token\"]},${meta}}}") else { assert false; return }
+        assert r_tok.contains("\"isError\":true") && r_tok.contains("token file")
+    }
+}
+
+test "http head parser, chunked decoder, and routing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let .Ok(h) = parse_http_head("POST /mcp?codemode=false HTTP/1.1\r\nHost: example\r\nAuthorization: Bearer http-secret-token\r\nContent-Length: 42\r\nMCP-Protocol-Version: 2025-11-25") else {
+            assert false
+            return
+        }
+        assert h.method == "POST"
+        assert h.path == "/mcp"
+        assert h.content_length == 42
+        assert h.mcp_version == "2025-11-25"
+
+        // Reject CL + TE smuggling and conflicting CL.
+        assert parse_http_head("POST /mcp HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") is .Err(400)
+        assert parse_http_head("POST /mcp HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6") is .Err(400)
+        assert parse_http_head("POST /mcp HTTP/1.1\r\nContent-Length: 99999999") is .Err(413)
+
+        // Chunked decoding.
+        let ch_s: str = "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+        let ch_b: [u8] = ch_s
+        assert decode_chunked(ch_b, 0, 1024) is .Ok { body } && body == "hello world"
+        assert decode_chunked(ch_b, 0, 4) is .TooLarge
+        let part_s: str = "5\r\nhel"
+        let part_b: [u8] = part_s
+        assert decode_chunked(part_b, 0, 1024) is .Incomplete
+
+        // Routing + auth + stateless 2025-11-25 + 202 notification.
+        let cfg = test_config("111:readonly", false)
+        let .Ok(hz) = parse_http_head("GET /healthz HTTP/1.1") else { assert false; return }
+        assert route_http_request(mut cfg, hz, "").status == 200
+
+        let .Ok(noauth) = parse_http_head("POST /mcp HTTP/1.1") else { assert false; return }
+        assert route_http_request(mut cfg, noauth, "{}").status == 401
+
+        let .Ok(get_mcp) = parse_http_head("GET /mcp HTTP/1.1") else { assert false; return }
+        assert route_http_request(mut cfg, get_mcp, "").status == 405
+
+        let .Ok(nf) = parse_http_head("GET /nope HTTP/1.1") else { assert false; return }
+        assert route_http_request(mut cfg, nf, "").status == 404
+
+        let ping_rep = route_http_request(mut cfg, h, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}")
+        assert ping_rep.status == 200 && ping_rep.body.contains("\"result\":{}")
+
+        let notif_rep = route_http_request(mut cfg, h, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif_rep.status == 202
+    }
+}

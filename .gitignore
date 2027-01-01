@@ -1,0 +1,11 @@
+.stelc/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/steldisc
+/discord-mcp
+/steldisc

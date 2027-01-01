@@ -1,0 +1,323 @@
+namespace steldisc
+
+/// Maximum cached `channel_id -> guild_id` entries kept in memory.
+pub const CHANNEL_CACHE_MAX: u64 = 4096
+
+/// Per-guild permission tier.
+@derive(Copy, std.Eq)
+pub enum Access {
+    /// Read-only dedicated tools and inline text attachments (no raw `request`, no disk writes).
+    ReadOnly,
+    /// `ReadOnly` plus `send_message` (text only, no `@everyone`), `create_thread`, `edit_message`, and `react`.
+    Message,
+    /// Full access including `delete_message`, `@everyone`, raw `request`, and local files in stdio mode.
+    Admin,
+}
+
+/// One `id:tier` entry parsed from `DISCORD_GUILDS`.
+pub struct GuildRule {
+    /// Discord guild snowflake ID.
+    pub id: str
+    /// Permission tier granted for this guild.
+    pub access: Access
+}
+
+/// Cached mapping from a Discord channel or thread ID to its owning guild ID.
+pub struct ChannelGuild {
+    /// Channel, thread, or forum post snowflake ID.
+    pub channel_id: str
+    /// Owning guild snowflake ID.
+    pub guild_id: str
+}
+
+/// Scope classification for a raw `request` tool call.
+pub enum RequestTarget {
+    /// `/guilds/{id}` or `/guilds/{id}/...`.
+    Guild { id: str },
+    /// `/channels/{id}` or `/channels/{id}/...`.
+    Channel { id: str },
+    /// `GET /users/@me` or `GET /users/{id}`.
+    UserRead,
+    /// Any other endpoint (blocked so calls cannot bypass guild scoping).
+    Denied,
+}
+
+/// Returns the lowercase config label for `a`.
+pub fn access_name(a: Access) -> str {
+    match a {
+        .ReadOnly => "readonly",
+        .Message => "message",
+        .Admin => "admin",
+    }
+}
+
+/// Returns the numeric ordering rank of `a` (`0` = readonly, `1` = message, `2` = admin).
+pub fn access_rank(a: Access) -> u8 {
+    match a {
+        .ReadOnly => 0,
+        .Message => 1,
+        .Admin => 2,
+    }
+}
+
+/// Returns true when `have` satisfies `need`.
+pub fn access_allows(have: Access, need: Access) -> bool {
+    access_rank(have) >= access_rank(need)
+}
+
+/// Parses a single permission tier (`readonly`, `message`, or `admin`).
+pub fn parse_access(raw: str) -> Result<Access, str> {
+    let v: str = ascii_lower(raw.trim())
+    if v == "readonly" {
+        .Ok(.ReadOnly)
+    } else if v == "message" {
+        .Ok(.Message)
+    } else if v == "admin" {
+        .Ok(.Admin)
+    } else {
+        .Err("invalid access tier '${raw}' (expected readonly, message, or admin)")
+    }
+}
+
+/// Parses `DISCORD_GUILDS` (`<id>[:<tier>],...`). Empty means all bot guilds at `readonly`.
+pub fn parse_guilds(raw: str) -> Result<Vec<GuildRule>, str> {
+    let out: Vec<GuildRule> = []
+    if raw.trim().is_empty() {
+        return .Ok(move out)
+    }
+    let parts: Vec<str> = raw.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let item: str = parts[i].trim()
+        if item.is_empty() {
+            i += 1
+            continue
+        }
+        let colon: Option<u64> = find_byte(item, ':')
+        let id: str = match colon {
+            .Some(idx) => substr(item, 0, idx).trim(),
+            .None => item.clone(),
+        }
+        let access: Access = match colon {
+            .Some(idx) => {
+                let tier_raw: str = substr(item, idx + 1, item.len()).trim()
+                if find_byte(tier_raw, ':') is .Some(_) {
+                    return .Err("invalid DISCORD_GUILDS entry '${item}' (expected <guild_id>[:readonly|message|admin])")
+                }
+                match parse_access(tier_raw) {
+                    .Ok(a) => a,
+                    .Err(e) => return .Err("DISCORD_GUILDS entry '${item}': ${e}"),
+                }
+            },
+            .None => .ReadOnly,
+        }
+        if !is_snowflake(id) {
+            return .Err("DISCORD_GUILDS contains invalid guild snowflake: '${id}'")
+        }
+        let j: u64 = 0
+        while j < out.len() {
+            if out[j].id == id {
+                return .Err("DISCORD_GUILDS contains duplicate guild ID: ${id}")
+            }
+            j += 1
+        }
+        out.push(GuildRule { id: move id, access: access })
+        i += 1
+    }
+    .Ok(move out)
+}
+
+/// Returns the highest permission tier across all configured guilds (`.ReadOnly` when unset).
+pub fn max_access(cfg: Config) -> Access {
+    let best: Access = .ReadOnly
+    let i: u64 = 0
+    while i < cfg.guilds.len() {
+        if access_rank(cfg.guilds[i].access) > access_rank(best) {
+            best = cfg.guilds[i].access
+        }
+        i += 1
+    }
+    best
+}
+
+/// Returns true when local disk file upload/download is enabled (stdio mode + at least one admin guild).
+pub fn allow_local_files(cfg: Config) -> bool {
+    cfg.local_files && (max_access(cfg) is .Admin)
+}
+
+/// Returns the single configured guild ID when exactly one guild is listed in `DISCORD_GUILDS`.
+pub fn default_guild_id(cfg: Config) -> Option<str> {
+    if cfg.guilds.len() == 1 {
+        .Some(cfg.guilds[0].id.clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the configured permission tier for `guild_id`, or `.None` when disallowed.
+pub fn access_for_guild(cfg: Config, guild_id: str) -> Option<Access> {
+    if cfg.guilds.is_empty() {
+        return .Some(.ReadOnly)
+    }
+    let i: u64 = 0
+    while i < cfg.guilds.len() {
+        if cfg.guilds[i].id == guild_id {
+            return .Some(cfg.guilds[i].access)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolves `guild_id` (auto-defaulting when 1 guild is configured) and checks `need`.
+pub fn resolve_guild_access(cfg: Config, provided: Option<str>, need: Access) -> Result<str, str> {
+    let gid: str = match provided {
+        .Some(v) => {
+            let t: str = v.trim()
+            if t.is_empty() { default_guild_id(cfg) ?? "" } else { t }
+        },
+        .None => default_guild_id(cfg) ?? "",
+    }
+    if gid.is_empty() {
+        return .Err("guild_id is required when zero or multiple guilds are configured (call list_guilds)")
+    }
+    if !is_snowflake(gid) {
+        return .Err("invalid guild_id snowflake: ${gid}")
+    }
+    let .Some(have) = access_for_guild(cfg, gid) else {
+        return .Err("guild_id ${gid} is not in DISCORD_GUILDS")
+    }
+    if !access_allows(have, need) {
+        return .Err("guild ${gid} has '${access_name(have)}' access; '${access_name(need)}' is required")
+    }
+    .Ok(move gid)
+}
+
+/// Records `channel_id -> guild_id` in the bounded in-memory cache.
+pub fn cache_channel_guild(mut cfg: Config, channel_id: str, guild_id: str) {
+    if channel_id.is_empty() || guild_id.is_empty() {
+        return
+    }
+    let i: u64 = 0
+    while i < cfg.channel_cache.len() {
+        if cfg.channel_cache[i].channel_id == channel_id {
+            cfg.channel_cache[i].guild_id = guild_id.clone()
+            return
+        }
+        i += 1
+    }
+    if cfg.channel_cache.len() >= CHANNEL_CACHE_MAX {
+        cfg.channel_cache.clear()
+    }
+    cfg.channel_cache.push(ChannelGuild {
+        channel_id: channel_id.clone(),
+        guild_id: guild_id.clone(),
+    })
+}
+
+/// Looks up a cached owning guild ID for `channel_id`.
+pub fn lookup_cached_guild(cfg: Config, channel_id: str) -> Option<str> {
+    let i: u64 = 0
+    while i < cfg.channel_cache.len() {
+        if cfg.channel_cache[i].channel_id == channel_id {
+            return .Some(cfg.channel_cache[i].guild_id.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolves the guild owning `channel_id` (cached; fetches `GET /channels/{id}` on miss) and enforces `need`.
+pub fn require_channel_access(
+    mut cfg: Config,
+    channel_id: str,
+    need: Access,
+) -> Result<Access, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !access_allows(max_access(cfg), need) {
+        return .Err("permission denied: '${access_name(need)}' access is required")
+    }
+    let gid: str = match lookup_cached_guild(cfg, channel_id) {
+        .Some(g) => g,
+        .None => {
+            let empty_files: Vec<str> = []
+            let resp = match discord_request(mut cfg, "GET", "/channels/${channel_id}", "", empty_files, false) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(move e),
+            }
+            if resp.status < 200 || resp.status >= 300 {
+                return .Err("Discord API HTTP ${resp.status}: ${resp.body}")
+            }
+            let bytes: [u8] = resp.body
+            let c = std.json.Cursor.new(bytes)
+            let found: str = (opt_str(c, "guild_id") ?? "").trim()
+            if found.is_empty() || !is_snowflake(found) {
+                return .Err("channel ${channel_id} is not a guild channel (DMs are not allowed)")
+            }
+            cache_channel_guild(mut cfg, channel_id, found)
+            found
+        },
+    }
+    let .Some(have) = access_for_guild(cfg, gid) else {
+        return .Err("channel ${channel_id} belongs to guild ${gid}, which is not in DISCORD_GUILDS")
+    }
+    if !access_allows(have, need) {
+        return .Err("guild ${gid} has '${access_name(have)}' access; '${access_name(need)}' is required")
+    }
+    .Ok(have)
+}
+
+priv fn first_segment_after(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = substr(path, prefix.len(), path.len())
+    let seg: str = match find_byte(rest, '/') {
+        .Some(idx) => substr(rest, 0, idx),
+        .None => rest,
+    }
+    if is_snowflake(seg) { .Some(move seg) } else { .None }
+}
+
+/// Classifies a raw `request` method and path to enforce guild scoping.
+pub fn classify_request_path(method: str, path_and_query: str) -> RequestTarget {
+    let path: str = strip_query(path_and_query)
+    if first_segment_after(path, "/guilds/") is .Some(gid) {
+        return .Guild { id: move gid }
+    }
+    if first_segment_after(path, "/channels/") is .Some(cid) {
+        return .Channel { id: move cid }
+    }
+    if method == "GET" && path == "/users/@me" {
+        return .UserRead
+    }
+    if method == "GET" && path.starts_with("/users/") {
+        let rest: str = substr(path, 7, path.len())
+        if is_snowflake(rest) {
+            return .UserRead
+        }
+    }
+    .Denied
+}
+
+/// Enforces `admin` access and guild scoping for the raw `request` tool.
+pub fn require_request_access(
+    mut cfg: Config,
+    method: str,
+    path_and_query: str,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !(max_access(cfg) is .Admin) {
+        return .Err("permission denied: 'admin' access is required for request")
+    }
+    match classify_request_path(method, path_and_query) {
+        .Guild { id } => match resolve_guild_access(cfg, .Some(id), .Admin) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(move e),
+        },
+        .Channel { id } => match require_channel_access(mut cfg, id, .Admin) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(move e),
+        },
+        .UserRead => .Ok(()),
+        .Denied => .Err("request only allows /guilds/{id}/..., /channels/{id}/..., GET /users/@me, and GET /users/{id}"),
+    }
+}

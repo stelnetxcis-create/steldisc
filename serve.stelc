@@ -1,0 +1,540 @@
+namespace steldisc
+
+/// Maximum HTTP request header size (16 KiB).
+pub const MAX_HTTP_HEAD_BYTES: u64 = 16384
+
+/// Maximum HTTP request body size (1 MiB).
+pub const MAX_HTTP_BODY_BYTES: u64 = 1048576
+
+/// Per-connection request read timeout (10 seconds, in nanoseconds).
+pub const HTTP_READ_TIMEOUT_NS: u64 = 10000000000
+
+/// Parsed HTTP/1.x request line and relevant headers.
+pub struct HttpHead {
+    /// Uppercase HTTP method (e.g. `POST`, `GET`).
+    pub method: str
+    /// Request path with query string stripped (e.g. `/mcp`).
+    pub path: str
+    /// Value of `Content-Length` (0 when absent).
+    pub content_length: u64
+    /// True when `Transfer-Encoding: chunked` was sent.
+    pub chunked: bool
+    /// True when `Expect: 100-continue` was sent.
+    pub expect_continue: bool
+    /// Raw trimmed `Authorization` header value (empty when absent).
+    pub authorization: str
+    /// Trimmed `MCP-Protocol-Version` header value (empty when absent).
+    pub mcp_version: str
+}
+
+/// Outgoing HTTP/1.1 response produced by `route_http_request`.
+pub struct HttpReply {
+    /// HTTP status code.
+    pub status: u64
+    /// Optional single extra header line (without trailing CRLF), e.g. `Allow: POST`.
+    pub extra_header: str
+    /// `Content-Type` header value (empty when `body` is empty).
+    pub content_type: str
+    /// Response body.
+    pub body: str
+}
+
+/// Result of attempting to decode a chunked HTTP/1.1 body from a buffered slice.
+pub enum ChunkResult {
+    /// More bytes are needed from the socket.
+    Incomplete,
+    /// Full body decoded as UTF-8.
+    Ok { body: str },
+    /// Decoded body exceeded `max_bytes`.
+    TooLarge,
+    /// Malformed chunk framing or invalid UTF-8.
+    Bad,
+}
+
+priv fn reason_phrase(status: u64) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 202 {
+        "Accepted"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 401 {
+        "Unauthorized"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 405 {
+        "Method Not Allowed"
+    } else if status == 408 {
+        "Request Timeout"
+    } else if status == 413 {
+        "Payload Too Large"
+    } else if status == 431 {
+        "Request Header Fields Too Large"
+    } else if status == 501 {
+        "Not Implemented"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+priv fn json_reply(status: u64, extra_header: str, body: str) -> HttpReply {
+    HttpReply {
+        status: status,
+        extra_header: extra_header.clone(),
+        content_type: "application/json",
+        body: body.clone(),
+    }
+}
+
+/// Formats an `HttpReply` as a complete HTTP/1.1 response with `Connection: close`.
+pub fn format_http_reply(r: HttpReply) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 192)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status)
+    out.push_byte(' ')
+    out.push_str(reason_phrase(r.status))
+    out.push_str("\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(r.body.len())
+    out.push_str("\r\n")
+    if !r.content_type.is_empty() {
+        out.push_str("Content-Type: ")
+        out.push_str(r.content_type)
+        out.push_str("\r\n")
+    }
+    if !r.extra_header.is_empty() {
+        out.push_str(r.extra_header)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !r.body.is_empty() {
+        out.push_str(r.body)
+    }
+    out
+}
+
+/// Parses an HTTP/1.x request head (everything before `\r\n\r\n`). Returns an HTTP error status on failure.
+pub fn parse_http_head(head: str) -> Result<HttpHead, u64> {
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.is_empty() {
+        return .Err(400)
+    }
+    let req_line: str = lines[0].clone()
+    let .Some(sp1) = find_byte(req_line, ' ') else { return .Err(400) }
+    let method: str = substr(req_line, 0, sp1)
+    let rest: str = substr(req_line, sp1 + 1, req_line.len())
+    let .Some(sp2) = find_byte(rest, ' ') else { return .Err(400) }
+    let target: str = substr(rest, 0, sp2)
+    let version: str = substr(rest, sp2 + 1, rest.len())
+    if method.is_empty() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return .Err(400)
+    }
+    let path: str = strip_query(target)
+    if !path.starts_with("/") {
+        return .Err(400)
+    }
+
+    let has_cl: bool = false
+    let content_length: u64 = 0
+    let chunked: bool = false
+    let expect_continue: bool = false
+    let authorization: str = ""
+    let mcp_version: str = ""
+
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        let .Some(colon) = find_byte(line, ':') else { return .Err(400) }
+        let name: str = ascii_lower(substr(line, 0, colon).trim())
+        let val: str = substr(line, colon + 1, line.len()).trim()
+        if name == "content-length" {
+            let parsed: u64 = try {
+                std.num.parse_u64(val)?
+            } catch {
+                std.Malformed { .. } => return .Err(400),
+                std.Overflow { .. } => return .Err(413),
+            }
+            if has_cl && parsed != content_length {
+                return .Err(400)
+            }
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return .Err(413)
+            }
+            has_cl = true
+            content_length = parsed
+        } else if name == "transfer-encoding" {
+            if ascii_lower(val) == "chunked" {
+                chunked = true
+            } else {
+                return .Err(501)
+            }
+        } else if name == "expect" {
+            if ascii_lower(val) == "100-continue" {
+                expect_continue = true
+            }
+        } else if name == "authorization" {
+            authorization = val
+        } else if name == "mcp-protocol-version" {
+            mcp_version = val
+        }
+        i += 1
+    }
+
+    if has_cl && chunked {
+        return .Err(400)
+    }
+
+    .Ok(HttpHead {
+        method: ascii_upper(method),
+        path: move path,
+        content_length: content_length,
+        chunked: chunked,
+        expect_continue: expect_continue,
+        authorization: move authorization,
+        mcp_version: move mcp_version,
+    })
+}
+
+priv fn hex_val(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u64())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a' + 10).to_u64())
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A' + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `raw[from..]`.
+pub fn decode_chunked(raw: [u8], from: u64, max_bytes: u64) -> ChunkResult {
+    let crlf_s: str = "\r\n"
+    let crlf: [u8] = crlf_s
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = from
+    let n: u64 = raw.len()
+    loop {
+        let .Some(line_end) = find_bytes_from(raw, crlf, pos) else {
+            return if n - pos > 64 { .Bad } else { .Incomplete }
+        }
+        let size: u64 = 0
+        let digits: u64 = 0
+        let i: u64 = pos
+        while i < line_end {
+            let c: u8 = raw[i]
+            if c == ';' {
+                break
+            }
+            if (c == ' ' || c == '\t') && digits > 0 {
+                i += 1
+                continue
+            }
+            let .Some(d) = hex_val(c) else { return .Bad }
+            if digits >= 16 {
+                return .TooLarge
+            }
+            size = (size << 4) | d
+            digits += 1
+            i += 1
+        }
+        if digits == 0 {
+            return .Bad
+        }
+        pos = line_end + 2
+        if size == 0 {
+            // Empty trailer ends immediately with CRLF; otherwise wait for CRLFCRLF.
+            if n - pos < 2 {
+                return .Incomplete
+            }
+            if raw[pos] == '\r' && raw[pos + 1] == '\n' {
+                return try {
+                    .Ok { body: out.to_str()? }
+                } catch {
+                    std.Malformed { .. } => .Bad,
+                }
+            }
+            let end_s: str = "\r\n\r\n"
+            let end_b: [u8] = end_s
+            return match find_bytes_from(raw, end_b, pos) {
+                .Some(_) => try {
+                    .Ok { body: out.to_str()? }
+                } catch {
+                    std.Malformed { .. } => .Bad,
+                },
+                .None => .Incomplete,
+            }
+        }
+        if size > max_bytes || out.len() > max_bytes - size {
+            return .TooLarge
+        }
+        if n - pos < size + 2 {
+            return .Incomplete
+        }
+        if raw[pos + size] != '\r' || raw[pos + size + 1] != '\n' {
+            return .Bad
+        }
+        let j: u64 = 0
+        while j < size {
+            out.push_byte(raw[pos + j])
+            j += 1
+        }
+        pos = pos + size + 2
+    }
+}
+
+priv fn is_authorized(expected: str, auth_header: str) -> bool {
+    if expected.is_empty() {
+        return true
+    }
+    if auth_header.len() <= 7 {
+        return false
+    }
+    let scheme: str = ascii_lower(substr(auth_header, 0, 7))
+    if scheme != "bearer " {
+        return false
+    }
+    let token: str = substr(auth_header, 7, auth_header.len()).trim()
+    const_time_eq(token, expected)
+}
+
+/// Routes one parsed HTTP request to `/healthz` or `/mcp`.
+pub fn route_http_request(
+    mut cfg: Config,
+    head: HttpHead,
+    body: str,
+) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if head.path == "/healthz" {
+        if head.method == "GET" {
+            return json_reply(200, "", "{\"ok\":true}")
+        }
+        return json_reply(405, "Allow: GET", "{\"error\":\"method not allowed\"}")
+    }
+    if head.path != "/mcp" {
+        return json_reply(404, "", "{\"error\":\"not found\"}")
+    }
+    if head.method != "POST" {
+        return json_reply(405, "Allow: POST", "{\"error\":\"method not allowed\"}")
+    }
+    if !is_authorized(cfg.http_token, head.authorization) {
+        return json_reply(401, "WWW-Authenticate: Bearer", "{\"error\":\"unauthorized\"}")
+    }
+    let state = SessionState { legacy: head.mcp_version == MCP_LEGACY_VERSION }
+    match handle_rpc_line(mut cfg, mut state, body) {
+        .Some(reply) => json_reply(200, "", reply),
+        .None => HttpReply { status: 202, extra_header: "", content_type: "", body: "" },
+    }
+}
+
+/// Returns true when `addr` binds to an IPv4 (`127.x.x.x`) or IPv6 (`::1`) loopback address.
+pub fn is_loopback_addr(addr: std.sys.SocketAddr) -> bool {
+    let ip_text: str = std.sys.IpAddr.text(std.sys.SocketAddr.ip(addr))
+    ip_text == "::1" || ip_text.starts_with("127.")
+}
+
+priv fn recv_with_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Result<u64, u64> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match res {
+            .Ok(n) => return .Ok(n),
+            .Err(k) => {
+                if !(k is .WouldBlock) {
+                    return .Err(400)
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(408)
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+}
+
+priv fn send_reply(fd: std.os.Fd, reply: HttpReply) needs { std.sys.Net } {
+    let _: bool = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        let raw = format_http_reply(reply)
+        std.sys.Net.send(fd, raw.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn copy_slice_str(view: [u8], start: u64, end: u64) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        b.push_byte(view[i])
+        i += 1
+    }
+    try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Result<(HttpHead, str), u64> needs { std.sys.Net, std.sys.Clock } {
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return .Err(500)
+    }
+    let deadline: u64 = std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS
+    let sep_s: str = "\r\n\r\n"
+    let sep: [u8] = sep_s
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let head_end: u64 = 0
+    loop {
+        if find_bytes_from(buf.view_of(), sep, 0) is .Some(idx) {
+            head_end = idx
+            break
+        }
+        if buf.len() >= MAX_HTTP_HEAD_BYTES {
+            return .Err(431)
+        }
+        let n = match recv_with_deadline(fd, mut buf, 4096, deadline) {
+            .Ok(v) => v,
+            .Err(code) => return .Err(code),
+        }
+        if n == 0 {
+            return .Err(400)
+        }
+    }
+    let .Some(head_str) = copy_slice_str(buf.view_of(), 0, head_end) else {
+        return .Err(400)
+    }
+    let head = match parse_http_head(head_str) {
+        .Ok(h) => h,
+        .Err(code) => return .Err(code),
+    }
+    if head.expect_continue {
+        let cont: str = "HTTP/1.1 100 Continue\r\n\r\n"
+        let cont_b: [u8] = cont
+        let _: bool = try {
+            std.sys.Net.set_nonblocking(fd, false)?
+            std.sys.Net.send(fd, cont_b)?
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let body_start: u64 = head_end + 4
+    if head.chunked {
+        loop {
+            match decode_chunked(buf.view_of(), body_start, MAX_HTTP_BODY_BYTES) {
+                .Ok { body } => return .Ok((move head, move body)),
+                .TooLarge => return .Err(413),
+                .Bad => return .Err(400),
+                .Incomplete => {},
+            }
+            if buf.len() - body_start > MAX_HTTP_BODY_BYTES + 65536 {
+                return .Err(413)
+            }
+            let n = match recv_with_deadline(fd, mut buf, 16384, deadline) {
+                .Ok(v) => v,
+                .Err(code) => return .Err(code),
+            }
+            if n == 0 {
+                return .Err(400)
+            }
+        }
+    }
+    let want_total: u64 = body_start + head.content_length
+    while buf.len() < want_total {
+        let rem: u64 = want_total - buf.len()
+        let step: u64 = if rem > 65536 { 65536 } else { rem }
+        let n = match recv_with_deadline(fd, mut buf, step, deadline) {
+            .Ok(v) => v,
+            .Err(code) => return .Err(code),
+        }
+        if n == 0 {
+            return .Err(400)
+        }
+    }
+    let .Some(body) = copy_slice_str(buf.view_of(), body_start, want_total) else {
+        return .Err(400)
+    }
+    .Ok((move head, move body))
+}
+
+priv fn handle_conn(
+    mut cfg: Config,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let reply: HttpReply = match read_http_request(fd) {
+        .Ok((head, body)) => route_http_request(mut cfg, head, body),
+        .Err(code) => json_reply(code, "", "{\"error\":\"${reason_phrase(code)}\"}"),
+    }
+    send_reply(fd, reply)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Runs the stateless HTTP/1.1 MCP server on `addr_str` (`POST /mcp`, `GET /healthz`).
+/// Local disk file tools are always disabled in HTTP mode. Terminate TLS in a reverse proxy.
+pub fn serve_http(
+    mut cfg: Config,
+    addr_str: str,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    cfg.local_files = false
+    let addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(addr_str)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${SERVER_NAME}: invalid --http address '${addr_str}' (expected ip:port, e.g. 127.0.0.1:8080)")
+            return 1
+        },
+    }
+    if !is_loopback_addr(addr) && cfg.http_token.is_empty() {
+        std.sys.Stdio.eprintln("${SERVER_NAME}: DISCORD_HTTP_TOKEN (or DISCORD_HTTP_TOKEN_FILE) is required when binding to a non-loopback address")
+        return 1
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${SERVER_NAME}: failed to listen on ${addr_str}")
+            return 1
+        },
+    }
+    let port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.SocketAddr.port(addr),
+    }
+    let auth_note: str = if cfg.http_token.is_empty() { "auth=off (loopback)" } else { "auth=bearer" }
+    std.sys.Stdio.eprintln("${SERVER_NAME} ${SERVER_VERSION} listening on ${std.sys.IpAddr.text(std.sys.SocketAddr.ip(addr))}:${port} (${auth_note}, max_access=${access_name(max_access(cfg))})")
+    let running: bool = true
+    while running {
+        let client_res: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move client_res {
+            .Some(fd) => handle_conn(mut cfg, move fd),
+            .None => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    0
+}

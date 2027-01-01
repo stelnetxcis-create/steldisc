@@ -1,0 +1,458 @@
+namespace steldisc
+
+/// Marker appended by `curl --write-out` to separate the response body from the HTTP status code.
+pub const STATUS_MARKER: str = "\n__DISCORD_MCP_STATUS__:"
+
+/// Runtime configuration and per-process caches.
+pub struct Config {
+    /// Discord bot token (kept off argv and disk).
+    pub token: str
+    /// Optional path `token` was read from (blocked from `send_message` uploads).
+    pub token_file: str
+    /// Optional Bearer token required on `POST /mcp` in `--http` mode.
+    pub http_token: str
+    /// Optional path `http_token` was read from (blocked from `send_message` uploads).
+    pub http_token_file: str
+    /// Configured `id:tier` guild rules (empty = all bot guilds at `readonly`).
+    pub guilds: Vec<GuildRule>
+    /// Bounded cache of `channel_id -> guild_id` lookups.
+    pub channel_cache: Vec<ChannelGuild>
+    /// True in local `stdio` mode; always false in `--http` mode.
+    pub local_files: bool
+    /// Base URL for Discord REST API (no trailing slash).
+    pub api_base: str
+    /// Path or name of the `curl` executable.
+    pub curl_bin: str
+    /// Directory for short-lived non-secret request body temp files.
+    pub temp_dir: str
+    /// Monotonic counter for unique temp file names.
+    pub seq: u64
+}
+
+/// Parsed HTTP response returned by `curl`.
+pub struct HttpResponse {
+    /// Three-digit HTTP status code.
+    pub status: u64
+    /// Response body text.
+    pub body: str
+}
+
+/// Returns the default `curl` binary path for the host OS.
+pub fn default_curl_bin() -> str {
+    if std.os.target() is .Windows {
+        "C:\\Windows\\System32\\curl.exe"
+    } else {
+        "curl"
+    }
+}
+
+priv fn default_temp_dir() -> str {
+    if std.os.target() is .Windows {
+        "."
+    } else {
+        "/tmp"
+    }
+}
+
+priv fn read_secret_env(var_name: str, file_var: str) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty(var_name) is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() && !is_safe_header_value(t) {
+            return .Err("${var_name} contains invalid whitespace or control characters")
+        }
+        return .Ok((move t, ""))
+    }
+    if std.sys.Env.var_non_empty(file_var) is .Some(p) {
+        let raw: str = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read ${file_var}: ${p}"),
+            std.Malformed { .. } => return .Err("${file_var} is not valid UTF-8: ${p}"),
+        }
+        let t: str = raw.trim()
+        if !t.is_empty() && !is_safe_header_value(t) {
+            return .Err("${file_var} contains invalid whitespace or control characters")
+        }
+        return .Ok((move t, move p))
+    }
+    .Ok(("", ""))
+}
+
+priv fn reject_removed_env(name: str) -> Result<(), str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(_) {
+        return .Err("${name} was removed; use DISCORD_GUILDS=<guild_id>[:readonly|message|admin],...")
+    }
+    .Ok(())
+}
+
+/// Loads `Config` from environment variables.
+pub fn load_config() -> Result<Config, str> needs { std.sys.Env, std.sys.Fs } {
+    match reject_removed_env("DISCORD_READ_ONLY") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match reject_removed_env("DISCORD_DEFAULT_GUILD_ID") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match reject_removed_env("DISCORD_ALLOWED_GUILDS") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    match reject_removed_env("DISCORD_PERMISSIONS") { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+
+    let (token, token_file) = match read_secret_env("DISCORD_BOT_TOKEN", "DISCORD_BOT_TOKEN_FILE") {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(move e),
+    }
+    let (http_token, http_token_file) = match read_secret_env("DISCORD_HTTP_TOKEN", "DISCORD_HTTP_TOKEN_FILE") {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(move e),
+    }
+    let guilds_raw: str = std.sys.Env.var_non_empty("DISCORD_GUILDS") ?? ""
+    let guilds: Vec<GuildRule> = match parse_guilds(guilds_raw) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(move e),
+    }
+    let api_base_raw: str = (std.sys.Env.var_non_empty("DISCORD_API_BASE") ?? "https://discord.com/api/v10").trim()
+    let api_base: str = if api_base_raw.ends_with("/") {
+        substr(api_base_raw, 0, api_base_raw.len() - 1)
+    } else {
+        api_base_raw
+    }
+    let curl_bin: str = std.sys.Env.var_non_empty("DISCORD_CURL_BIN") ?? default_curl_bin()
+    let temp_dir: str = std.sys.Env.var_non_empty("TEMP")
+        ?? (std.sys.Env.var_non_empty("TMPDIR")
+        ?? (std.sys.Env.var_non_empty("TMP") ?? default_temp_dir()))
+    let cache: Vec<ChannelGuild> = []
+    .Ok(Config {
+        token: move token,
+        token_file: move token_file,
+        http_token: move http_token,
+        http_token_file: move http_token_file,
+        guilds: move guilds,
+        channel_cache: move cache,
+        local_files: true,
+        api_base: move api_base,
+        curl_bin: move curl_bin,
+        temp_dir: move temp_dir,
+        seq: 0,
+    })
+}
+
+priv fn redact_secrets(cfg: Config, msg: str) -> str {
+    let s1: str = redact(msg, cfg.token)
+    redact(s1, cfg.http_token)
+}
+
+/// Splits raw `curl` stdout into `(status, body)` using `STATUS_MARKER`.
+pub fn parse_curl_output(stdout: str) -> Result<HttpResponse, str> {
+    let .Some(idx) = rfind(stdout, STATUS_MARKER) else {
+        return .Err("curl did not emit an HTTP status marker")
+    }
+    let code_str: str = substr(stdout, idx + STATUS_MARKER.len(), stdout.len()).trim()
+    let status: u64 = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid HTTP status from curl: ${code_str}"),
+        std.Overflow { .. } => return .Err("invalid HTTP status from curl: ${code_str}"),
+    }
+    let body: str = substr(stdout, 0, idx)
+    .Ok(HttpResponse { status: status, body: move body })
+}
+
+/// Parses `retry_after` (in seconds, float or int) from a Discord JSON body into milliseconds.
+pub fn parse_retry_after_ms(body: str, fallback_ms: u64, min_ms: u64, max_ms: u64) -> u64 {
+    let bytes: [u8] = body
+    let c = std.json.Cursor.new(bytes)
+    let secs: f64 = try {
+        c.field("retry_after")?.as_f64()?
+    } catch {
+        std.json.Bad { .. } => return fallback_ms,
+    }
+    if secs <= 0.0 {
+        return min_ms
+    }
+    let ms_f: f64 = secs * 1000.0 + 100.0
+    if ms_f >= max_ms.to_f64() {
+        return max_ms
+    }
+    let ms: u64 = ms_f.to_u64()
+    if ms < min_ms { min_ms } else { ms }
+}
+
+/// Parameters for generating a `curl -K -` request config.
+pub struct CurlRequest {
+    /// Discord bot token.
+    pub token: str
+    /// Uppercase HTTP method.
+    pub method: str
+    /// Full target URL.
+    pub url: str
+    /// Optional path to a temporary JSON body file.
+    pub body_file: str
+}
+
+/// Builds the `curl -K -` config text for an authenticated Discord API request.
+pub fn build_curl_config(req: CurlRequest, file_paths: Vec<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("silent\n")
+    b.push_str("show-error\n")
+    b.push_str("globoff\n")
+    b.push_str("compressed\n")
+    b.push_str("max-time = 30\n")
+    if req.url.starts_with("https://") {
+        b.push_str("proto = \"=https\"\n")
+    }
+    b.push_str("request = ")
+    push_curl_quoted(mut b, req.method)
+    b.push_byte('\n')
+    b.push_str("url = ")
+    push_curl_quoted(mut b, req.url)
+    b.push_byte('\n')
+    b.push_str("header = ")
+    push_curl_quoted(mut b, "Authorization: Bot ${req.token}")
+    b.push_byte('\n')
+    b.push_str("header = ")
+    push_curl_quoted(mut b, "User-Agent: DiscordBot (https://github.com/stelnetxcis-create/steldisc, ${SERVER_VERSION})")
+    b.push_byte('\n')
+    if !file_paths.is_empty() {
+        if !req.body_file.is_empty() {
+            b.push_str("form = ")
+            push_curl_quoted(mut b, "payload_json=<${req.body_file};type=application/json")
+            b.push_byte('\n')
+        }
+        let i: u64 = 0
+        while i < file_paths.len() {
+            let p: str = file_paths[i].clone()
+            b.push_str("form = ")
+            push_curl_quoted(mut b, "files[${i}]=@${p}")
+            b.push_byte('\n')
+            i += 1
+        }
+    } else if !req.body_file.is_empty() {
+        b.push_str("header = \"Content-Type: application/json\"\n")
+        b.push_str("data-binary = ")
+        push_curl_quoted(mut b, "@${req.body_file}")
+        b.push_byte('\n')
+    } else if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        b.push_str("header = \"Content-Length: 0\"\n")
+    }
+    b.push_str("write-out = \"\\n__DISCORD_MCP_STATUS__:%{http_code}\"\n")
+    bytes_to_str(b)
+}
+
+priv fn run_curl_with_config(curl_bin: str, cfg_text: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 40000000000)
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn curl (${curl_bin})"),
+    }
+    let write_ok: bool = try {
+        child.write_all(cfg_text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        std.sys.PipeChild.abort(move child)
+        return .Err("failed to write request config to curl stdin")
+    }
+    let out: std.sys.Output = try {
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed waiting for curl to finish"),
+    }
+    .Ok(move out)
+}
+
+priv fn next_temp_body_path(mut cfg: Config) -> str needs { std.sys.Process } {
+    cfg.seq += 1
+    let pid: u32 = std.sys.Process.pid()
+    let name: str = "steldisc-${pid}-${cfg.seq}.json"
+    std.path.join(cfg.temp_dir, name)
+}
+
+priv fn remove_temp(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Executes an authenticated Discord REST request with automatic 429 retry (and optional 202 retry).
+pub fn discord_request(
+    mut cfg: Config,
+    method: str,
+    path_and_query: str,
+    json_body: str,
+    file_paths: Vec<str>,
+    retry_202: bool,
+) -> Result<HttpResponse, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if cfg.token.is_empty() {
+        return .Err("DISCORD_BOT_TOKEN is not configured (set DISCORD_BOT_TOKEN or DISCORD_BOT_TOKEN_FILE)")
+    }
+    let m: str = ascii_upper(method.trim())
+    if (max_access(cfg) is .ReadOnly) && m != "GET" && m != "HEAD" {
+        return .Err("permission denied: server is readonly; blocked ${m} ${path_and_query}")
+    }
+    if !file_paths.is_empty() && !allow_local_files(cfg) {
+        return .Err("permission denied: local file uploads require admin access in stdio mode")
+    }
+    if !is_safe_api_path(path_and_query) {
+        return .Err("invalid or unsafe Discord API path: ${path_and_query}")
+    }
+    let fi: u64 = 0
+    while fi < file_paths.len() {
+        let fp: str = file_paths[fi].clone()
+        if !is_safe_upload_path(fp) {
+            return .Err("unsupported characters in upload file path: ${fp}")
+        }
+        if same_path_loose(fp, cfg.token_file) || same_path_loose(fp, cfg.http_token_file) {
+            return .Err("refusing to upload configured token file")
+        }
+        let exists: bool = try {
+            std.sys.Fs.exists(fp)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            return .Err("upload file not found: ${fp}")
+        }
+        fi += 1
+    }
+    let body_file: str = ""
+    if !json_body.is_empty() {
+        body_file = next_temp_body_path(mut cfg)
+        let wrote: bool = try {
+            std.sys.Fs.write(body_file, std.bytes.of_str(json_body))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            return .Err("failed to write temporary request body file")
+        }
+    }
+    let url: str = "${cfg.api_base}${path_and_query}"
+    let curl_req = CurlRequest {
+        token: cfg.token.clone(),
+        method: m,
+        url: url,
+        body_file: body_file.clone(),
+    }
+    let cfg_text: str = build_curl_config(curl_req, file_paths)
+    let attempt: u64 = 0
+    let max_attempts: u64 = if retry_202 { 4 } else { 3 }
+    let result: Result<HttpResponse, str> = .Err("request did not run")
+    while attempt < max_attempts {
+        attempt += 1
+        let out: std.sys.Output = match run_curl_with_config(cfg.curl_bin, cfg_text) {
+            .Ok(o) => o,
+            .Err(e) => {
+                result = .Err(move e)
+                break
+            },
+        }
+        if out.timed_out {
+            result = .Err("Discord API request timed out")
+            break
+        }
+        let exit_ok: bool = match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if !exit_ok {
+            let err_msg: str = redact_secrets(cfg, out.stderr.trim())
+            result = .Err("curl failed: ${err_msg}")
+            break
+        }
+        let resp: HttpResponse = match parse_curl_output(out.stdout) {
+            .Ok(r) => r,
+            .Err(e) => {
+                result = .Err(move e)
+                break
+            },
+        }
+        if resp.status == 429 && attempt < max_attempts {
+            let wait_ms: u64 = parse_retry_after_ms(resp.body, 1500, 250, 10000)
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            continue
+        }
+        if retry_202 && resp.status == 202 && attempt < max_attempts {
+            let wait_ms: u64 = parse_retry_after_ms(resp.body, 2000, 1000, 5000)
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            continue
+        }
+        result = .Ok(move resp)
+        break
+    }
+    let _ = remove_temp(body_file)
+    result
+}
+
+/// Downloads a Discord CDN attachment without sending the bot token.
+pub fn discord_download_cdn(
+    cfg: Config,
+    url: str,
+    save_path: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    if !is_discord_cdn_url(url) {
+        return .Err("url must start with https://cdn.discordapp.com/ or https://media.discordapp.net/")
+    }
+    if !save_path.is_empty() {
+        if !allow_local_files(cfg) {
+            return .Err("permission denied: save_path requires admin access in stdio mode")
+        }
+        if !is_safe_local_path(save_path) {
+            return .Err("invalid save_path")
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("silent\n")
+    b.push_str("show-error\n")
+    b.push_str("globoff\n")
+    b.push_str("location\n")
+    b.push_str("max-redirs = 2\n")
+    b.push_str("max-time = 30\n")
+    b.push_str("proto = \"=https\"\n")
+    b.push_str("proto-redir = \"=https\"\n")
+    b.push_str("url = ")
+    push_curl_quoted(mut b, url)
+    b.push_byte('\n')
+    if !save_path.is_empty() {
+        b.push_str("max-filesize = 20971520\n")
+        b.push_str("output = ")
+        push_curl_quoted(mut b, save_path)
+        b.push_byte('\n')
+    } else {
+        b.push_str("max-filesize = 262144\n")
+    }
+    b.push_str("write-out = \"\\n__DISCORD_MCP_STATUS__:%{http_code}\"\n")
+    let out = match run_curl_with_config(cfg.curl_bin, bytes_to_str(b)) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(move e),
+    }
+    if out.timed_out {
+        return .Err("attachment download timed out")
+    }
+    let exit_ok: bool = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !exit_ok {
+        let em: str = redact_secrets(cfg, out.stderr.trim())
+        return .Err("attachment download failed: ${em}")
+    }
+    let resp = match parse_curl_output(out.stdout) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(move e),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("attachment HTTP ${resp.status}: ${resp.body}")
+    }
+    if !save_path.is_empty() {
+        return .Ok("Saved attachment to ${save_path}")
+    }
+    .Ok(resp.body)
+}

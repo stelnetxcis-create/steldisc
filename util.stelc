@@ -1,0 +1,591 @@
+namespace steldisc
+
+/// Discord epoch (2015-01-01T00:00:00.000Z) in Unix milliseconds.
+pub const DISCORD_EPOCH_MS: i64 = 1420070400000
+
+/// Converts a `Bytes` buffer known to hold UTF-8 into an owned `str`.
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+/// Converts a UTF-8 byte slice into an owned `str`, returning empty on invalid UTF-8.
+pub fn slice_to_str(s: [u8]) -> str {
+    std.text.from_utf8_slice(s) ?? ""
+}
+
+/// Returns true when `s` is a non-empty ASCII digit string (1..=20 digits).
+pub fn is_snowflake(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0 || n > 20 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns true when `s` is a non-empty printable ASCII token with no whitespace or control chars.
+pub fn is_safe_header_value(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c < 33 || c > 126 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Compares two strings in constant time with respect to their contents (when lengths match).
+pub fn const_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i += 1
+    }
+    diff == 0
+}
+
+/// Replaces every occurrence of `secret` in `s` with `[redacted]` when `secret` is non-empty.
+pub fn redact(s: str, secret: str) -> str {
+    if secret.is_empty() {
+        return s.clone()
+    }
+    std.text.replace(s, secret, "[redacted]")
+}
+
+/// Lowercases ASCII bytes in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    bytes_to_str(out)
+}
+
+/// Uppercases ASCII bytes in `s`.
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    bytes_to_str(out)
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10)
+    }
+}
+
+priv fn is_unreserved(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_'
+        || c == '.'
+        || c == '~'
+}
+
+/// RFC 3986 percent-encodes `s` (safe for query values and path segments such as emoji).
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(c >> 4))
+            out.push_byte(hex_upper(c & 15))
+        }
+        i += 1
+    }
+    bytes_to_str(out)
+}
+
+/// Appends `key=url_encode(value)` to a query string buffer, inserting `?` or `&`.
+pub fn query_push(mut q: std.bytes.Bytes, key: str, value: str) {
+    if q.is_empty() {
+        q.push_byte('?')
+    } else {
+        q.push_byte('&')
+    }
+    q.push_str(url_encode(key))
+    q.push_byte('=')
+    q.push_str(url_encode(value))
+}
+
+/// Appends `key=<u64>` to a query string buffer.
+pub fn query_push_u64(mut q: std.bytes.Bytes, key: str, value: u64) {
+    if q.is_empty() {
+        q.push_byte('?')
+    } else {
+        q.push_byte('&')
+    }
+    q.push_str(url_encode(key))
+    q.push_byte('=')
+    q.push_u64(value)
+}
+
+/// Appends `key=true|false` to a query string buffer.
+pub fn query_push_bool(mut q: std.bytes.Bytes, key: str, value: bool) {
+    query_push(mut q, key, if value { "true" } else { "false" })
+}
+
+/// Escapes a value as a double-quoted string for a `curl -K -` config file.
+pub fn push_curl_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+/// Converts a Discord snowflake, `YYYY-MM-DD`, or RFC 3339 timestamp into a snowflake string.
+pub fn to_snowflake(input: str) -> Result<str, str> {
+    let s: str = input.trim()
+    if s.is_empty() {
+        return .Err("empty snowflake or timestamp")
+    }
+    if is_snowflake(s) {
+        return .Ok(move s)
+    }
+    let normalized: str = if s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
+        "${s}T00:00:00Z"
+    } else {
+        s.clone()
+    }
+    let ts: std.time.Timestamp = try {
+        std.time.parse_rfc3339(normalized)?
+    } catch {
+        std.Malformed { .. } => return .Err("expected a snowflake ID, YYYY-MM-DD, or RFC 3339 timestamp: ${s}"),
+    }
+    let ms: i64 = ts.ns / 1000000
+    if ms <= DISCORD_EPOCH_MS {
+        return .Ok("0")
+    }
+    let delta: u64 = (ms - DISCORD_EPOCH_MS).to_u64()
+    let id: u64 = delta << 22
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u64(id)
+    .Ok(bytes_to_str(out))
+}
+
+/// Returns the portion of `path_and_query` before the first `?`.
+pub fn strip_query(path_and_query: str) -> str {
+    match find_byte(path_and_query, '?') {
+        .Some(idx) => substr(path_and_query, 0, idx),
+        .None => path_and_query.clone(),
+    }
+}
+
+/// Validates a relative Discord API path (and optional query) so traversal and host escapes fail.
+pub fn is_safe_api_path(path_and_query: str) -> bool {
+    let n: u64 = path_and_query.len()
+    if n == 0 || path_and_query.byte(0) != '/' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = path_and_query.byte(i)
+        if c <= 32 || c == 127 || c == '#' {
+            return false
+        }
+        i += 1
+    }
+    let path: str = strip_query(path_and_query)
+    if path.contains("//") || path.contains("..") || path.contains("\\") || path.contains("://") {
+        return false
+    }
+    let lower: str = ascii_lower(path)
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false
+    }
+    true
+}
+
+/// Returns true when `url` points to Discord's official attachment CDN over HTTPS.
+pub fn is_discord_cdn_url(url: str) -> bool {
+    if !(url.starts_with("https://cdn.discordapp.com/") || url.starts_with("https://media.discordapp.net/")) {
+        return false
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let c: u8 = url.byte(i)
+        if c <= 32 || c == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns true when `path` is non-empty and contains no ASCII control characters.
+pub fn is_safe_local_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c < 32 || c == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns true when `path` is safe to pass inside a curl `form = "files[i]=@..."` directive.
+pub fn is_safe_upload_path(path: str) -> bool {
+    if !is_safe_local_path(path) {
+        return false
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c == ';' || c == '"' || c == ',' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Compares two file paths after normalizing slashes (and case on Windows).
+pub fn same_path_loose(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    let na: str = std.text.replace_ascii_byte(a.trim(), '\\', '/')
+    let nb: str = std.text.replace_ascii_byte(b.trim(), '\\', '/')
+    if std.os.target() is .Windows {
+        ascii_lower(na) == ascii_lower(nb)
+    } else {
+        na == nb
+    }
+}
+
+/// Helper to build a JSON object cleanly with automatic comma insertion.
+pub struct JsonObj {
+    /// Underlying output buffer.
+    pub buf: std.bytes.Bytes
+    /// Number of fields already written.
+    pub count: u64
+}
+
+/// Creates a new JSON object builder starting with `{`.
+pub fn JsonObj.new() -> JsonObj {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_byte('{')
+    JsonObj { buf: move b, count: 0 }
+}
+
+priv fn json_obj_key(mut o: JsonObj, key: str) {
+    if o.count > 0 {
+        o.buf.push_byte(',')
+    }
+    std.json.push_str(mut o.buf, key)
+    o.buf.push_byte(':')
+    o.count += 1
+}
+
+/// Adds a string field to the JSON object.
+pub fn JsonObj.put_str(mut o: JsonObj, key: str, val: str) {
+    json_obj_key(mut o, key)
+    std.json.push_str(mut o.buf, val)
+}
+
+/// Adds a `u64` field to the JSON object.
+pub fn JsonObj.put_u64(mut o: JsonObj, key: str, val: u64) {
+    json_obj_key(mut o, key)
+    o.buf.push_u64(val)
+}
+
+/// Adds a `bool` field to the JSON object.
+pub fn JsonObj.put_bool(mut o: JsonObj, key: str, val: bool) {
+    json_obj_key(mut o, key)
+    o.buf.push_str(if val { "true" } else { "false" })
+}
+
+/// Adds a pre-encoded raw JSON value field to the JSON object.
+pub fn JsonObj.put_raw(mut o: JsonObj, key: str, raw_json: str) {
+    json_obj_key(mut o, key)
+    o.buf.push_str(raw_json)
+}
+
+/// Finishes the JSON object with `}` and returns it as a `str`.
+pub fn JsonObj.finish(move o: JsonObj) -> str {
+    let JsonObj { buf, .. } = move o
+    buf.push_byte('}')
+    bytes_to_str(buf)
+}
+
+/// Reads an optional string field from a JSON object cursor, ignoring missing or null.
+pub fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Reads an optional `u64` field from a JSON object cursor, ignoring missing or null.
+pub fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Reads an optional `bool` field from a JSON object cursor, ignoring missing or null.
+pub fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Reads a field that may be either a single string or an array of strings.
+pub fn opt_str_list(c: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let field: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Ok(move out),
+    }
+    let .Some(fc) = field else {
+        return .Ok(move out)
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON for '${key}'"),
+    }
+    match k {
+        .Null => .Ok(move out),
+        .Str => {
+            let v: str = try {
+                fc.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("invalid string for '${key}'"),
+            }
+            if !v.is_empty() {
+                out.push(move v)
+            }
+            .Ok(move out)
+        },
+        .Array => {
+            let it: std.json.Cursor = fc
+            loop {
+                let next: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("invalid array for '${key}'"),
+                }
+                let .Some(el) = next else {
+                    break
+                }
+                let v: str = try {
+                    el.as_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("expected string element in '${key}'"),
+                }
+                if !v.is_empty() {
+                    out.push(move v)
+                }
+            }
+            .Ok(move out)
+        },
+        _ => .Err("'${key}' must be a string or array of strings"),
+    }
+}
+
+/// Encodes a `Vec<str>` as a JSON array of strings.
+pub fn encode_str_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, items[i])
+        i += 1
+    }
+    out.push_byte(']')
+    bytes_to_str(out)
+}
+
+/// Finds the byte index of the first occurrence of `target` in `s`, if any.
+pub fn find_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds the byte index of the first occurrence of `needle` in `hay` starting at `from`.
+pub fn find_bytes_from(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0 {
+        return if from <= hn { .Some(from) } else { .None }
+    }
+    if from > hn || nn > hn - from {
+        return .None
+    }
+    let last: u64 = hn - nn
+    let pos: u64 = from
+    while pos <= last {
+        let matched: bool = true
+        let j: u64 = 0
+        while j < nn {
+            if hay[pos + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(pos)
+        }
+        pos += 1
+    }
+    .None
+}
+
+/// Finds the byte index of the last occurrence of `needle` in `hay`, if any.
+pub fn rfind(hay: str, needle: str) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0 {
+        return .Some(hn)
+    }
+    if nn > hn {
+        return .None
+    }
+    let pos: u64 = hn - nn
+    loop {
+        let matched: bool = true
+        let j: u64 = 0
+        while j < nn {
+            if hay.byte(pos + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(pos)
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    .None
+}
+
+/// Extracts a byte-range substring `[start..end]` as an owned `str`.
+pub fn substr(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi: u64 = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    let i: u64 = start
+    while i < hi {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    bytes_to_str(out)
+}
+
+/// Returns a Discord channel type label for its numeric ID.
+pub fn channel_type_name(t: u64) -> str {
+    if t == 0 {
+        "text"
+    } else if t == 1 {
+        "dm"
+    } else if t == 2 {
+        "voice"
+    } else if t == 3 {
+        "group_dm"
+    } else if t == 4 {
+        "category"
+    } else if t == 5 {
+        "announcement"
+    } else if t == 10 {
+        "announcement_thread"
+    } else if t == 11 {
+        "public_thread"
+    } else if t == 12 {
+        "private_thread"
+    } else if t == 13 {
+        "stage"
+    } else if t == 14 {
+        "directory"
+    } else if t == 15 {
+        "forum"
+    } else if t == 16 {
+        "media"
+    } else {
+        "unknown"
+    }
+}
